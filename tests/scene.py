@@ -58,7 +58,8 @@ def project(points: np.ndarray) -> np.ndarray:
 
 def config() -> Config:
     zone = project([[0, 0], [LENGTH, 0], [LENGTH, WIDTH], [0, WIDTH]])
-    return Config(Calibration(zone.tolist(), LENGTH, WIDTH, list(SIZE)), count_line_mm=LINE)
+    calibration = Calibration(zone.tolist(), LENGTH, WIDTH, list(SIZE))
+    return Config(calibration, count_line_mm=LINE, px_per_mm=0.5)  # coarser than usual, for speed
 
 
 def clock(seconds: float, fps: float = 25) -> np.ndarray:

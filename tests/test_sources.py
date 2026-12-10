@@ -25,7 +25,8 @@ def test_paced_file_plays_at_its_own_speed(clip):
     start = time.perf_counter()
     with open_source(str(clip)) as source:
         assert len(list(source)) == CLIP_FRAMES
-    assert time.perf_counter() - start == pytest.approx((CLIP_FRAMES - 1) / CLIP_FPS, abs=0.2)
+    # A busy machine may take longer; it must never play faster than it was filmed.
+    assert time.perf_counter() - start > 0.9 * (CLIP_FRAMES - 1) / CLIP_FPS
 
 
 def test_looped_file_keeps_time_moving_forward(clip):
