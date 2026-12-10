@@ -19,6 +19,7 @@ class LineMonitor:
         self._since = 0.0  # start of the throughput window after a reset
         self._now = 0.0
         self._slow_since: float | None = None
+        self._running_since = 0.0
         self._stopped = False
         self._steady: float | None = None
         self._light: float | None = None
@@ -61,7 +62,7 @@ class LineMonitor:
 
         stopped = self._slow_since is not None and t - self._slow_since > 0.25
         if stopped != self._stopped:
-            self._stopped = stopped
+            self._stopped, self._running_since = stopped, t
             kind, text = (
                 (EventKind.BELT_STOPPED, "Belt stopped") if stopped else (EventKind.BELT_STARTED, "Belt running again")
             )
@@ -74,7 +75,7 @@ class LineMonitor:
             return BeltState.ACCELERATING
         if trend < -25:
             return BeltState.SLOWING
-        if abs(trend) < 12:
+        if abs(trend) < 12 and t - self._running_since > 1.5:
             if self._steady is not None and abs(speed - self._steady) > max(0.12 * self._steady, 15):
                 events.append(Event(t, EventKind.BELT_SPEED_CHANGE, f"Belt now at {speed:.0f} mm/s", value=speed))
                 self._steady = speed

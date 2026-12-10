@@ -18,8 +18,10 @@ from .types import ObjectMotion
 
 _GATE_MM = 55.0
 _SPEED_WINDOW_S = 0.6
-_CONFIRM_HITS = 6
-_CONFIRM_TRAVEL_MM = 40.0
+_CONFIRM_HITS = 8
+_MIN_EVIDENCE = 0.5  # share of its life an object must have been seen as separate
+_CONFIRM_TRAVEL_MM = 40.0  # carried this far by the belt before it is believed
+_SUDDEN_TRAVEL_MM = 200.0  # the same, for something that appears in mid-belt instead of riding in
 _COAST_S = 2.0
 _HELD = (ObjectMotion.JAMMED, ObjectMotion.SLIPPING)
 
@@ -38,10 +40,15 @@ class Track:
     frames: int = 1
     counted: bool = False
     visible: bool = True
+    merged: bool = False  # currently indistinguishable from a neighbour it touches
     speed: float | None = None
     motion: ObjectMotion = ObjectMotion.MEASURING
     trail: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=64))  # (t, x, belt travel)
     _lag_since: float | None = None
+
+    @property
+    def evidence(self) -> float:
+        return self.hits / self.frames
 
     @property
     def confirmed(self) -> bool:
@@ -70,13 +77,15 @@ class Tracker:
             self._measure(tr, t, belt_speed)
             tr.motion = self._classify(tr, t, belt_speed)
             self._confirm(tr, travel)
-            if tr.confirmed and not tr.counted and tr.born_x < self._line <= tr.x:
+            arrived = tr.born_x < self._line <= tr.x
+            if arrived and tr.confirmed and not tr.counted and tr.evidence > _MIN_EVIDENCE:
                 tr.counted = True
                 crossed.append(tr)
         self.tracks = [tr for tr in self.tracks if self._alive(tr, t)]
         return sorted(crossed, key=lambda tr: -tr.x)
 
     def _associate(self, detections: list[Detection], t: float, travel: float) -> None:
+        detections = self._set_aside_merged(detections, t)
         unmatched = set(range(len(detections)))
         if self.tracks and detections:
             dx0 = np.array([d.x_mm for d in detections])
@@ -100,6 +109,20 @@ class Tracker:
                 Track(d, d.x_mm, d.y_mm, born_t=t, born_x=d.x_mm, born_travel=travel, last_seen=t)
             )
 
+    def _set_aside_merged(self, detections: list[Detection], t: float) -> list[Detection]:
+        """Objects known to be separate stay separate when they blur into one blob."""
+        single = []
+        for tr in self.tracks:
+            tr.merged = False
+        for d in detections:
+            inside = [tr for tr in self.tracks if tr.confirmed and _covers(d, tr)]
+            if len(inside) < 2:
+                single.append(d)
+                continue
+            for tr in inside:
+                tr.merged, tr.last_seen = True, t
+        return single
+
     @staticmethod
     def _hit(tr: Track, d: Detection, t: float, travel: float) -> None:
         tr.det, tr.x, tr.y = d, d.x_mm, 0.7 * tr.y + 0.3 * d.y_mm
@@ -111,10 +134,12 @@ class Tracker:
 
     def _confirm(self, tr: Track, travel: float) -> None:
         """Only something the belt has demonstrably carried is an object."""
-        if tr.confirmed or tr.hits < _CONFIRM_HITS or tr.hits < 0.5 * tr.frames:
+        if tr.confirmed or tr.hits < _CONFIRM_HITS or tr.evidence < 0.5:
             return
         moved, belt_moved = tr.x - tr.born_x, travel - tr.born_travel
-        if moved > _CONFIRM_TRAVEL_MM and 0.35 * belt_moved < moved < 1.8 * belt_moved:
+        rode_in = tr.born_x < 0.25 * self._length
+        needed = _CONFIRM_TRAVEL_MM if rode_in else _SUDDEN_TRAVEL_MM
+        if moved > needed and 0.35 * belt_moved < moved < 1.8 * belt_moved:
             tr.id = self._next_id
             self._next_id += 1
 
@@ -139,20 +164,29 @@ class Tracker:
         if abs(belt_speed) < self._stop_speed:
             tr._lag_since = None
             return ObjectMotion.STOPPED
-        if belt_speed < 4 * self._stop_speed or tr.speed > 0.75 * belt_speed:
+        keeping_up = 0.5 if tr.motion is ObjectMotion.JAMMED else 0.75
+        if belt_speed < 4 * self._stop_speed or tr.speed > keeping_up * belt_speed:
             tr._lag_since = None
             return ObjectMotion.RIDING
         if tr._lag_since is None:
             tr._lag_since = t
         if t - tr._lag_since < 0.7:  # the belt itself may only just have changed speed
             return tr.motion if tr.motion in _HELD else ObjectMotion.RIDING
-        return ObjectMotion.JAMMED if tr.speed < 0.2 * belt_speed else ObjectMotion.SLIPPING
+        if tr.motion is ObjectMotion.JAMMED or tr.speed < 0.2 * belt_speed:
+            return ObjectMotion.JAMMED
+        return ObjectMotion.SLIPPING
 
     def _alive(self, tr: Track, t: float) -> bool:
         unseen = t - tr.last_seen
         if tr.x > self._length + 20 or (tr.x > self._length - 60 and unseen > 0.2):
             return False
+        if tr.frames > 25 and tr.evidence < 0.6 * _MIN_EVIDENCE:
+            return False
         return unseen < (_COAST_S if tr.confirmed else 0.25)
+
+
+def _covers(d: Detection, tr: Track) -> bool:
+    return d.x_min_mm + 10 < tr.x < d.x_max_mm - 10 and d.y_min_mm - 15 < tr.y < d.y_max_mm - 15
 
 
 def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, float]:
