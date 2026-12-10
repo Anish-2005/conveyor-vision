@@ -16,12 +16,12 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from conveyor.config import Config, load_config
 from conveyor.pipeline import Pipeline
+from conveyor.realtime import keep_pace
 from conveyor.sources import open_source
 from conveyor.types import BeltState, EventKind, FrameResult
 
@@ -350,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     scenarios = args.scenario or available
 
     workers = min(len(scenarios), max(1, (os.cpu_count() or 2) // 2))
-    with ProcessPoolExecutor(workers, initializer=cv2.setNumThreads, initargs=(2,)) as pool:
+    with ProcessPoolExecutor(workers, initializer=keep_pace) as pool:
         scores = list(pool.map(evaluate, scenarios))
     rows = [s.to_dict() for s in [*scores, pooled(scores)]]
     print(text_table(rows))
