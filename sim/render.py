@@ -172,6 +172,7 @@ def write_config() -> None:
         "name": "Line 1",
         "source": "samples/demo.mp4",
         "count_line_mm": COUNT_LINE_MM,
+        "min_object_mm": 50,
         "calibration": {
             "image_points": IMAGE_POINTS, "length_mm": LENGTH_MM, "width_mm": WIDTH_MM, "image_size": [WIDTH, HEIGHT],
         },

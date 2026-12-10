@@ -1,6 +1,7 @@
 name: Line 1
 source: samples/demo.mp4
 count_line_mm: 720.0
+min_object_mm: 50
 calibration:
   image_points:
   - [96.0, 574.39]

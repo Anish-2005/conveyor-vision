@@ -263,7 +263,7 @@ def demo() -> Scenario:
         if 43.5 < t < 45.6:  # a ballast on its way out
             k *= 1 - 0.28 * _ramp(t, 43.5, 43.7) * _ramp(t, 45.6, 45.4) * (np.sin(2 * np.pi * 3.1 * t) > 0.25)
         sun = _ramp(t, 46.0, 47.0) * _ramp(t, 51.8, 50.6)
-        return {"lamps": (k, k), "sun": (180 + (t - 46.0) * 110, 210, sun)}
+        return {"lamps": (k, k), "sun": (560 + (t - 46.0) * 8, 210, sun)}
 
     return Scenario("demo", T, belt, lay.items, stage)
 
