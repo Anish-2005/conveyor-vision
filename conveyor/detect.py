@@ -15,6 +15,7 @@ import numpy as np
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
 _BRIGHTER, _DARKER, _COLOUR = 0.26, 0.42, 0.15  # log-contrast that marks an object
 _LOW_RES = 4
+_SEAM_MEAN = 0.62  # edge strength a seam must average over its whole length
 _SEAM_STEP = 3  # rows per step when tracing a seam; allows a lean of about 30 degrees
 # Splits a log-colour difference into brightness (first row) and hue (the other two).
 _OPPONENT = np.array([[1 / 3, 1 / 3, 1 / 3], [2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
@@ -60,11 +61,17 @@ class ObjectDetector:
         diff -= self._local_light(diff, bare)
 
         light, hue_a, hue_b = cv2.split(cv2.transform(diff, _OPPONENT))
-        k = self._contrast
-        plain = cv2.inRange(light, -_DARKER * k, _BRIGHTER * k) & cv2.inRange(
-            cv2.magnitude(hue_a, hue_b), 0, _COLOUR * k
-        )
-        self._mask = self._clean((plain == 0).astype(np.uint8))
+        hue = cv2.magnitude(hue_a, hue_b)
+        # A grubby or badly lit belt is noisier, so it takes more to stand out from it.
+        sample = bare[::4, ::4]
+        spread = 1.48 * float(np.median(np.abs(light[::4, ::4][sample]))) if sample.any() else 0.0
+        low, high = max(_DARKER, 3.5 * spread), max(_BRIGHTER, 3.5 * spread)
+
+        def outside(k: float) -> np.ndarray:
+            k *= self._contrast
+            return (cv2.inRange(light, -low * k, high * k) & cv2.inRange(hue, 0, _COLOUR * k)) == 0
+
+        self._mask = self._clean(outside(1.0).astype(np.uint8), core=outside(1.4))
 
         self._learn(log, offset, dt, moving, riding)
         return self._mask
@@ -73,12 +80,11 @@ class ObjectDetector:
         """Turn the mask into one detection per object, separating those that touch."""
         detections: list[Detection] = []
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        edges = _seam_edges(bird) if contours else ()
         for contour in contours:
             x, y, w, h = cv2.boundingRect(contour)
             blob = np.zeros((h, w), np.uint8)
             cv2.drawContours(blob, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
-            pieces = self._split(blob, [e[y : y + h, x : x + w] for e in edges])
+            pieces = self._split(blob, _seam_edges(bird[y : y + h, x : x + w]))
             for piece in pieces:
                 found = self._describe(piece, (x, y), mask.shape, touching=len(pieces) > 1)
                 if found is not None:
@@ -108,13 +114,21 @@ class ObjectDetector:
         value = cv2.GaussianBlur(value * usable[..., None], (0, 0), sigma) / (weight[..., None] + 0.08)
         return cv2.resize(value, (diff.shape[1], diff.shape[0]), interpolation=cv2.INTER_LINEAR)
 
-    def _clean(self, mask: np.ndarray) -> np.ndarray:
+    def _clean(self, mask: np.ndarray, core: np.ndarray) -> np.ndarray:
+        """Tidy the mask, and drop any patch that is nowhere clearly different from the belt."""
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _disc(max(3, int(self.min_px * 0.5) | 1)))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disc(max(5, int(self.min_px * 0.4) | 1)))
         out = np.zeros_like(mask)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        keep = [c for c in contours if cv2.contourArea(c) > 0.6 * self.min_px**2]
-        cv2.drawContours(out, keep, -1, 1, cv2.FILLED)
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < 0.6 * self.min_px**2:
+                continue
+            x, y, w, h = cv2.boundingRect(c)
+            patch = np.zeros((h, w), np.uint8)
+            cv2.drawContours(patch, [c], -1, 1, cv2.FILLED, offset=(-x, -y))
+            if np.count_nonzero(core[y : y + h, x : x + w] & (patch > 0)) > 0.25 * area:
+                out[y : y + h, x : x + w] |= patch
         return out
 
     def _learn(self, log: np.ndarray, offset: np.ndarray, dt: float, moving: bool, riding: np.ndarray) -> None:
@@ -127,7 +141,7 @@ class ObjectDetector:
 
     # -- separating touching objects --------------------------------------------
 
-    def _split(self, blob: np.ndarray, edges: list[np.ndarray]) -> list[np.ndarray]:
+    def _split(self, blob: np.ndarray, edges: tuple[np.ndarray, np.ndarray]) -> list[np.ndarray]:
         end_to_end, side_by_side = edges
         parts = self._cut_notch(blob) or self._cut_seam(blob, end_to_end)
         if not parts:
@@ -182,6 +196,8 @@ class ObjectDetector:
         solid = cv2.resize(blob.astype(np.float32), (w, rows), interpolation=cv2.INTER_AREA) > 0.5
         edges = cv2.resize(gradient * blob, (w, rows), interpolation=cv2.INTER_AREA)
         strength = np.where(solid, edges, 0.5).astype(np.float32)
+        if strength[:, margin : w - margin].max(axis=1).mean() < _SEAM_MEAN:
+            return None  # not even the best column of every row adds up to a seam
 
         reach = 2
         total, step = strength.copy(), np.zeros((rows, w), np.int8)
@@ -199,7 +215,7 @@ class ObjectDetector:
         if inside.sum() < 0.6 * rows:
             return None
         along = strength[np.arange(rows), path][inside]
-        if along.mean() < 0.62 or (along > 0.3).mean() < 0.85:
+        if along.mean() < _SEAM_MEAN or (along > 0.3).mean() < 0.85:
             return None
         border = np.interp(np.arange(h), np.linspace(0, h - 1, rows), path)
         left = (blob * (np.arange(w)[None] < border[:, None])).astype(np.uint8)
@@ -247,13 +263,13 @@ def _disc(size: int) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
 
-def _seam_edges(bird: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _seam_edges(patch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Where one object might end and the next begin, 0..1, along and across the belt.
 
     Across the belt only a change of hue counts: every box already shows a
     brightness edge there, between its top and its near side.
     """
-    log = cv2.LUT(bird, _LOG)
+    log = cv2.LUT(patch, _LOG)
     along = np.abs(cv2.Scharr(log, cv2.CV_32F, 1, 0)).max(axis=2)
     hue = cv2.transform(log, _OPPONENT[1:])
     across = np.abs(cv2.Scharr(hue, cv2.CV_32F, 0, 1)).max(axis=2)
