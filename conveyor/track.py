@@ -23,6 +23,7 @@ _MIN_EVIDENCE = 0.5  # share of its life an object must have been seen as separa
 _CONFIRM_TRAVEL_MM = 40.0  # carried this far by the belt before it is believed
 _SUDDEN_TRAVEL_MM = 200.0  # the same, for something that appears in mid-belt instead of riding in
 _COAST_S = 2.0
+_TALL = 1.12  # the most a tall object's height can exaggerate its speed
 _HELD = (ObjectMotion.JAMMED, ObjectMotion.SLIPPING)
 
 
@@ -33,7 +34,6 @@ class Track:
     y: float
     born_t: float
     born_x: float
-    born_travel: float
     last_seen: float
     id: int = 0  # given once the object is confirmed
     hits: int = 1
@@ -43,12 +43,23 @@ class Track:
     merged: bool = False  # currently indistinguishable from a neighbour it touches
     speed: float | None = None
     motion: ObjectMotion = ObjectMotion.MEASURING
-    trail: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=64))  # (t, x, belt travel)
+    trail: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=40))  # (t, x, belt travel)
     _lag_since: float | None = None
+    _ride: list[tuple[float, float]] = field(default_factory=list)  # (belt travel, x) while riding
 
     @property
     def evidence(self) -> float:
         return self.hits / self.frames
+
+    def exaggeration(self) -> float:
+        """How much faster than it really is this object looks, because its top is nearer the camera than the belt.
+
+        Nothing outruns the belt it rides on, so whatever it seems to gain over a whole ride is height, not speed.
+        """
+        if len(self._ride) < 8 or self._ride[-1][0] - self._ride[0][0] < 100:
+            return 1.0
+        travel, x = np.array(self._ride).T
+        return float(np.clip(_fit(travel, x)[0], 1.0, _TALL))
 
     @property
     def confirmed(self) -> bool:
@@ -76,7 +87,9 @@ class Tracker:
         for tr in self.tracks:
             self._measure(tr, t, belt_speed)
             tr.motion = self._classify(tr, t, belt_speed)
-            self._confirm(tr, travel)
+            if tr.motion is ObjectMotion.RIDING and tr.last_seen == t and not (tr.merged or tr.det.clipped):
+                tr._ride.append((travel, tr.x))
+            self._confirm(tr)
             arrived = tr.born_x < self._line <= tr.x
             if arrived and tr.confirmed and not tr.counted and tr.evidence > _MIN_EVIDENCE:
                 tr.counted = True
@@ -106,7 +119,7 @@ class Tracker:
         for c in sorted(unmatched):
             d = detections[c]
             self.tracks.append(
-                Track(d, d.x_mm, d.y_mm, born_t=t, born_x=d.x_mm, born_travel=travel, last_seen=t)
+                Track(d, d.x_mm, d.y_mm, born_t=t, born_x=d.x_mm, last_seen=t)
             )
 
     def _set_aside_merged(self, detections: list[Detection], t: float) -> list[Detection]:
@@ -132,14 +145,15 @@ class Tracker:
             tr.trail.clear()  # a half-visible object has no reliable position
         tr.trail.append((t, d.x_mm, travel))
 
-    def _confirm(self, tr: Track, travel: float) -> None:
+    def _confirm(self, tr: Track) -> None:
         """Only something the belt has demonstrably carried is an object."""
-        if tr.confirmed or tr.hits < _CONFIRM_HITS or tr.evidence < 0.5:
+        if tr.confirmed or tr.hits < _CONFIRM_HITS or tr.evidence < 0.5 or len(tr.trail) < 5:
             return
-        moved, belt_moved = tr.x - tr.born_x, travel - tr.born_travel
         rode_in = tr.born_x < 0.25 * self._length
         needed = _CONFIRM_TRAVEL_MM if rode_in else _SUDDEN_TRAVEL_MM
-        if moved > needed and 0.35 * belt_moved < moved < 1.8 * belt_moved:
+        (_, x0, travel0), (_, x1, travel1) = tr.trail[0], tr.trail[-1]
+        in_step = 0.6 < (x1 - x0) / max(travel1 - travel0, 1.0) < 1.6
+        if tr.x - tr.born_x > needed and in_step:
             tr.id = self._next_id
             self._next_id += 1
 
@@ -154,7 +168,7 @@ class Tracker:
             time, x, travel = np.array(pts).T
             alone, alone_error = _fit(time, x)
             slip, slip_error = _fit(time, x - travel)
-            tr.speed = alone if alone_error < slip_error else belt_speed + slip
+            tr.speed = (alone if alone_error < slip_error else belt_speed + slip) / tr.exaggeration()
         elif t - tr.last_seen > 0.5:
             tr.speed = None
 
