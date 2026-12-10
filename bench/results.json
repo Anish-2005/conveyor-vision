@@ -27,7 +27,7 @@
       "belt_mae_mm_s": 1.6,
       "belt_mae_pct": 0.64,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 4.26,
+      "object_mae_mm_s": 4.25,
       "object_mae_pct": 1.7
     },
     {
@@ -57,8 +57,8 @@
       "belt_mae_mm_s": 1.06,
       "belt_mae_pct": 0.42,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 3.44,
-      "object_mae_pct": 1.38
+      "object_mae_mm_s": 3.57,
+      "object_mae_pct": 1.43
     },
     {
       "scenario": "low_contrast",
@@ -72,8 +72,8 @@
       "belt_mae_mm_s": 0.81,
       "belt_mae_pct": 0.32,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 3.32,
-      "object_mae_pct": 1.33
+      "object_mae_mm_s": 3.16,
+      "object_mae_pct": 1.26
     },
     {
       "scenario": "low_quality",
@@ -87,8 +87,8 @@
       "belt_mae_mm_s": 3.85,
       "belt_mae_pct": 1.54,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 4.0,
-      "object_mae_pct": 1.6
+      "object_mae_mm_s": 4.03,
+      "object_mae_pct": 1.61
     },
     {
       "scenario": "occlusion",
@@ -102,8 +102,8 @@
       "belt_mae_mm_s": 0.65,
       "belt_mae_pct": 0.26,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 2.7,
-      "object_mae_pct": 1.08
+      "object_mae_mm_s": 2.75,
+      "object_mae_pct": 1.1
     },
     {
       "scenario": "slip",
@@ -117,8 +117,8 @@
       "belt_mae_mm_s": 1.64,
       "belt_mae_pct": 0.66,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 4.52,
-      "object_mae_pct": 1.81
+      "object_mae_mm_s": 4.49,
+      "object_mae_pct": 1.8
     },
     {
       "scenario": "stop_go",
@@ -132,8 +132,8 @@
       "belt_mae_mm_s": 6.53,
       "belt_mae_pct": 2.61,
       "state_wrong_s": 0.0,
-      "object_mae_mm_s": 5.77,
-      "object_mae_pct": 2.31
+      "object_mae_mm_s": 5.76,
+      "object_mae_pct": 2.3
     },
     {
       "scenario": "touching",
@@ -182,9 +182,9 @@
     "object_mae_pct": 1.59
   },
   "timing": {
-    "process_ms_p50": 20.7,
-    "process_ms_p95": 36.4,
-    "achievable_fps": 44.0,
+    "process_ms_p50": 20.8,
+    "process_ms_p95": 31.9,
+    "achievable_fps": 45.6,
     "fps_headroom": 1.8,
     "machine": "13th Gen Intel(R) Core(TM) i5-13450HX, Windows 11, Python 3.12.6"
   }

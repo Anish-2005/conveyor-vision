@@ -67,6 +67,7 @@ Two ideas carry most of the weight:
 | Object jams or slips | Its speed is compared with the belt's, and an alert is raised |
 | Tall objects look too fast | Their tops are nearer the camera. Nothing outruns the belt it rides on, so each object's own ride calibrates the effect away |
 | Dirt and stains on the belt | Detection adapts to how grubby the belt is, and only counts what the belt has demonstrably carried in |
+| Weave too fine for the camera | When the belt reading is physically impossible, the objects on it decide instead |
 | Camera drops frames | Speeds use capture time, never frame counts |
 
 ## Results
@@ -90,6 +91,24 @@ Most misses are in one clip where *every* object touches another, including iden
 exactly for every frame. The system was tuned on three of the clips (`demo`, `touching`, `uneven`); the other eight were
 only used to check it. Reproduce with `python -m sim.render --all` and `python -m bench.evaluate`.
 
+### On a real belt
+
+Two clips of steel bolts on a real conveyor, counted by eye first and then by the system:
+
+| Clip | By eye | System |
+|---|--:|--:|
+| `bolt-detection.mp4`, 30 s | 6 | **6** |
+| `bolt-multi-size-detection.mp4`, 98 s | 17 | **17** |
+
+▶ **[Watch the 30-second test](docs/real-belt.mp4)**. Footage by Intel, from
+[intel-iot-devkit/sample-videos](https://github.com/intel-iot-devkit/sample-videos), under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); outlines and numbers added.
+
+It was worth doing. The first try found 1 bolt of 6: the belt's weave is too fine for the camera and aliases, as wagon
+wheels do on film, so the belt seemed to stand still. Two rules fixed it: nothing outruns the belt it rides on, and no
+real belt changes speed in an instant. These clips do not say how big the belt is, so the speeds shown are estimates.
+They are easy in other ways: one object at a time, seen from straight above.
+
 ## Limits
 
 - The speed is only as accurate as the tape measure used for calibration: 1 % wrong there is 1 % wrong here.
@@ -98,7 +117,7 @@ only used to check it. Reproduce with `python -m sim.render --all` and `python -
 - Objects stacked on top of each other look like one object from a single camera. So do identical boxes lying exactly
   flush side by side.
 - A patch of light that happens to travel along at the speed of the belt can be mistaken for an object.
-- Not yet tested on a real factory line. The rendered footage is realistic, but it is not a substitute for that.
+- Tested on two short clips of a real belt, not yet on a working factory line.
 
 ## Layout
 

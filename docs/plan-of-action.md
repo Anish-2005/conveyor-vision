@@ -14,7 +14,8 @@ passed, how fast each one is moving, and how fast the belt is moving.
    identity through slow-downs, stops and a hand passing over. One that disobeys is jammed, and is flagged.
 5. **Count once, at a line, with evidence.** An object counts when it crosses the line, and never twice. Every counted
    object is also laid out on an "unrolled belt" picture, so anyone can check the count by eye.
-6. **Prove it.** Run it on eleven difficult clips where the true answer is known exactly, and publish the errors.
+6. **Prove it.** Run it on eleven difficult clips where the true answer is known exactly, and publish the errors. Then try it on footage
+   of a real belt.
 
 **Why no neural network?** The task says *any* object, and there is no training data for one plant's products. The belt
 is the one thing that is always known, so the system learns the belt instead. It needs no GPU, no labels and no

@@ -1,23 +1,17 @@
+# Intel's bolt-detection.mp4 (CC BY 4.0), https://github.com/intel-iot-devkit/sample-videos
+# The belt runs right to left. Its real size is not given; 400 mm across the picture is an estimate.
+name: "Real belt (footage: Intel, CC BY 4.0)"
+source: bolt-detection.mp4
+count_line_mm: 240.0
+min_object_mm: 10
+stop_speed_mm_s: 6
+px_per_mm: 1.8
 calibration:
   image_points:
-  - - 1013.76
-    - 565.76
-  - - 10.24
-    - 565.76
-  - - 10.24
-    - 10.24
-  - - 1013.76
-    - 10.24
+  - [1013.8, 489.6]
+  - [10.2, 489.6]
+  - [10.2, 115.2]
+  - [1013.8, 115.2]
   length_mm: 400.0
-  width_mm: 221.4
-  image_size:
-  - 1024
-  - 576
-source: bolt-detection.mp4
-name: 'Real belt (footage: Intel, CC BY 4.0)'
-count_line_mm: 240.0
-px_per_mm: 1.8
-min_object_mm: 8
-max_speed_mm_s: 1500.0
-stop_speed_mm_s: 6
-object_contrast: 1.0
+  width_mm: 149.2
+  image_size: [1024, 576]
