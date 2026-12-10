@@ -19,7 +19,7 @@ const MOTION = {
   JAMMED: ["JAMMED", "bad"],
   STOPPED: ["stopped", ""],
 };
-const EVENT_TONE = { BELT_STOPPED: "bad", JAM: "bad", BELT_SPEED_CHANGE: "warn", LIGHT_CHANGE: "warn" };
+const EVENT_TONE = { BELT_STOPPED: "bad", JAM: "bad", LIGHT_CHANGE: "warn" };
 
 const $ = (id) => document.getElementById(id);
 const css = getComputedStyle(document.documentElement);
@@ -78,7 +78,7 @@ function remember(data) {
     counts = [];
     beltEvents = [];
   }
-  history.push([data.t, data.belt_speed_mm_s, data.belt_state === "STOPPED"]);
+  if (data.belt_state !== "STARTING_UP") history.push([data.t, data.belt_speed_mm_s, data.belt_state === "STOPPED"]);
 
   const oldest = data.t - WINDOW_S;
   const first = history.findIndex((p) => p[0] >= oldest);
@@ -153,8 +153,9 @@ function showObjects({ objects, belt_speed_mm_s }) {
     const [word, tone] = o ? MOTION[o.motion] : ["", ""];
     row.className = tone;
     row.cells[0].textContent = o ? `#${o.id}` : "";
-    row.cells[1].textContent = o ? whole(o.speed_mm_s) : "";
-    row.cells[2].textContent = o && o.speed_mm_s != null ? signed(o.speed_mm_s - belt_speed_mm_s) : "";
+    const speed = o?.speed_mm_s == null ? null : Math.max(0, o.speed_mm_s);
+    row.cells[1].textContent = o ? whole(speed) : "";
+    row.cells[2].textContent = speed == null ? "" : signed(speed - belt_speed_mm_s);
     row.cells[3].textContent = word;
   });
   const hidden = objects.length - slots.filter((id) => id !== null).length;

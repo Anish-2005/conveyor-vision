@@ -151,7 +151,7 @@ tr.bad td { color: var(--red-text); }
 .key-line { width: 1.5rem; height: 2px; background: var(--text); margin-right: .5rem; }
 .key-dot { width: .5rem; height: .5rem; border-radius: 50%; background: var(--value); margin: 0 .5rem 0 1.5rem; }
 
-.log { display: grid; grid-template-columns: 1fr 1fr; gap: 1.75rem; padding-bottom: 0; }
+.log { display: grid; grid-template-columns: minmax(0, 1fr) 14.5rem; gap: 1rem; padding-bottom: 0; }
 .log > div { min-width: 0; }
 ol { list-style: none; height: 8.5rem; overflow: hidden; margin-top: .25rem; }
 li { display: grid; grid-template-columns: 5rem minmax(0, 1fr); line-height: 1.7rem; font-size: 1.0625rem; }

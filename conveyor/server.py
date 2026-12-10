@@ -88,9 +88,8 @@ def _mjpeg(runner: Runner) -> Iterator[bytes]:
     yield b"--frame\r\n"
     seq = 0
     while not runner.stopping:
-        new_seq, jpeg = runner.wait_frame(seq)
-        if new_seq > seq:
-            seq = new_seq
+        seq, jpeg = runner.wait_frame(seq)
+        if jpeg:  # on a timeout this repeats the last frame, which browsers otherwise hold back
             yield b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n--frame\r\n"
 
 

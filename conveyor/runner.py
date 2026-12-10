@@ -155,8 +155,9 @@ class Runner:
             self._frame_seq += 1
             self._published.append(now)
             self._latency_ms.append((now - started) * 1000)
-            stopped = result.belt_state is BeltState.STOPPED
-            self._history.append((latest["t"], latest["belt_speed_mm_s"], stopped))
+            if result.belt_state is not BeltState.STARTING_UP:
+                stopped = result.belt_state is BeltState.STOPPED
+                self._history.append((latest["t"], latest["belt_speed_mm_s"], stopped))
             for event in result.events:
                 self._log_event(event, result)
             self._new_frame.notify_all()
