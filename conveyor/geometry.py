@@ -31,6 +31,7 @@ class BeltGeometry:
         )
         self.bird_to_image = self.belt_to_image @ self._bird_to_belt
         self._maps = self._build_maps()
+        self.camera_x_mm, self.camera_height_mm = self._locate_camera(frame_size)
 
     def _build_maps(self) -> tuple[np.ndarray, np.ndarray]:
         w, h = self.size
@@ -40,6 +41,26 @@ class BeltGeometry:
         return cv2.convertMaps(
             src[:, 0].reshape(h, w), src[:, 1].reshape(h, w), cv2.CV_16SC2
         )
+
+    def _locate_camera(self, frame_size: tuple[int, int]) -> tuple[float, float]:
+        """Where along the belt the camera stands and how high, read off the homography alone.
+
+        With square pixels, the belt's two axes must come out perpendicular and
+        equally scaled. Only one focal length makes them so.
+        """
+        centre = np.array([[1, 0, -frame_size[0] / 2], [0, 1, -frame_size[1] / 2], [0, 0, 1]])
+        h = centre @ self.belt_to_image
+        a, b = h[:, 0], h[:, 1]
+        p = np.array([a[:2] @ b[:2], a[:2] @ a[:2] - b[:2] @ b[:2]])
+        q = np.array([a[2] * b[2], a[2] ** 2 - b[2] ** 2])
+        inverse_f2 = -(p @ q) / (p @ p)
+        if inverse_f2 <= 0:  # seen from straight above: perspective says nothing
+            return self.length_mm / 2, 10 * self.length_mm
+        k = np.diag([inverse_f2**0.5, inverse_f2**0.5, 1]) @ h
+        k /= np.linalg.norm(k[:, 0])
+        rotation = np.column_stack([k[:, 0], k[:, 1], np.cross(k[:, 0], k[:, 1])])
+        x, _, z = -rotation.T @ k[:, 2]
+        return float(x), abs(float(z))
 
     def to_birdseye(self, frame: np.ndarray) -> np.ndarray:
         return cv2.remap(frame, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)

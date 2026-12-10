@@ -12,11 +12,13 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .separate import Separator
+
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
-_BRIGHTER, _DARKER, _COLOUR = 0.26, 0.42, 0.15  # log-contrast that marks an object
+_BRIGHTER, _DARKER, _HUE = 0.17, 0.34, 0.055  # smallest log-contrast that marks an object
+_GRAIN_MM = 4.0  # belt grain finer than this is averaged away before looking for objects
+_CONTACT_MM = 18.0
 _LOW_RES = 4
-_SEAM_MEAN = 0.62  # edge strength a seam must average over its whole length
-_SEAM_STEP = 3  # rows per step when tracing a seam; allows a lean of about 30 degrees
 # Splits a log-colour difference into brightness (first row) and hue (the other two).
 _OPPONENT = np.array([[1 / 3, 1 / 3, 1 / 3], [2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
 
@@ -37,8 +39,11 @@ class Detection:
 
 
 class ObjectDetector:
-    def __init__(self, size: tuple[int, int], ppm: float, min_object_mm: float, contrast: float):
+    def __init__(
+        self, size: tuple[int, int], ppm: float, min_object_mm: float, contrast: float, separator: Separator
+    ):
         self.ppm = ppm
+        self._separator = separator
         self.min_px = min_object_mm * ppm
         self.light_level = 1.0
         self._contrast = contrast
@@ -60,19 +65,10 @@ class ObjectDetector:
         diff -= offset
         diff -= self._local_light(diff, bare)
 
-        light, hue_a, hue_b = cv2.split(cv2.transform(diff, _OPPONENT))
-        hue = cv2.magnitude(hue_a, hue_b)
-        # A grubby or badly lit belt is noisier, so it takes more to stand out from it.
-        sample = bare[::4, ::4]
-        spread = 1.48 * float(np.median(np.abs(light[::4, ::4][sample]))) if sample.any() else 0.0
-        low, high = max(_DARKER, 3.5 * spread), max(_BRIGHTER, 3.5 * spread)
-
-        def outside(k: float) -> np.ndarray:
-            k *= self._contrast
-            return (cv2.inRange(light, -low * k, high * k) & cv2.inRange(hue, 0, _COLOUR * k)) == 0
-
-        self._mask = self._clean(outside(1.0).astype(np.uint8), core=outside(1.4))
-
+        difference = self._difference(diff, bare)
+        self._mask = self._clean(
+            (difference > self._contrast).astype(np.uint8), core=difference > 1.5 * self._contrast
+        )
         self._learn(log, offset, dt, moving, riding)
         return self._mask
 
@@ -84,12 +80,29 @@ class ObjectDetector:
             x, y, w, h = cv2.boundingRect(contour)
             blob = np.zeros((h, w), np.uint8)
             cv2.drawContours(blob, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
-            pieces = self._split(blob, _seam_edges(bird[y : y + h, x : x + w]))
+            pieces = self._separator.split(blob, bird[y : y + h, x : x + w], x)
             for piece in pieces:
                 found = self._describe(piece, (x, y), mask.shape, touching=len(pieces) > 1)
                 if found is not None:
                     detections.append(found)
         return detections
+
+    def _difference(self, diff: np.ndarray, bare: np.ndarray) -> np.ndarray:
+        """How unlike the belt each pixel is; 1 is the threshold.
+
+        A grubby or badly lit belt is noisier, so it takes more to stand out from it.
+        """
+        parts = cv2.GaussianBlur(cv2.transform(diff, _OPPONENT), (0, 0), _GRAIN_MM * self.ppm)
+        light, hue_a, hue_b = cv2.split(parts)
+        hue = cv2.magnitude(hue_a, hue_b)
+        sample = bare[::4, ::4]
+        noise = hue_noise = 0.0
+        if sample.any():
+            noise = 1.48 * float(np.median(np.abs(light[::4, ::4][sample])))
+            hue_noise = float(np.median(hue[::4, ::4][sample]))
+        brighter, darker = max(_BRIGHTER, 4 * noise), max(_DARKER, 5 * noise)
+        light = np.where(light > 0, light / brighter, light / darker)
+        return cv2.magnitude(light, hue / max(_HUE, 4 * hue_noise))
 
     # -- lighting and background ------------------------------------------------
 
@@ -133,104 +146,12 @@ class ObjectDetector:
 
     def _learn(self, log: np.ndarray, offset: np.ndarray, dt: float, moving: bool, riding: np.ndarray) -> None:
         near = cv2.dilate(self._mask, np.ones((9, 9), np.uint8))
-        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.6), (1 - near) & (riding == 0))
+        calm = 0.6 if moving else 5.0  # a stopped belt would print its stains into the model
+        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (riding == 0))
         if moving:
             # A patch that stays put while the belt runs under it is light, not an object.
-            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 2.0), near & (riding == 0))
+            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 1.0), near & (riding == 0))
         self._belt[riding > 0] += (1 - np.exp(-dt / 0.6)) * offset
-
-    # -- separating touching objects --------------------------------------------
-
-    def _split(self, blob: np.ndarray, edges: tuple[np.ndarray, np.ndarray]) -> list[np.ndarray]:
-        end_to_end, side_by_side = edges
-        parts = self._cut_notch(blob) or self._cut_seam(blob, end_to_end)
-        if not parts:
-            turned = self._cut_seam(np.ascontiguousarray(blob.T), np.ascontiguousarray(side_by_side.T))
-            parts = [np.ascontiguousarray(p.T) for p in turned or []]
-        if not parts:
-            return [blob]
-        return [piece for part in parts for piece in self._split(part, edges)]
-
-    def _cut_notch(self, blob: np.ndarray) -> list[np.ndarray] | None:
-        """A single box or can always casts a convex outline, so a notch means two objects."""
-        contours, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        contour = max(contours, key=cv2.contourArea)
-        if len(contour) < 20:
-            return None
-        defects = cv2.convexityDefects(contour, cv2.convexHull(contour, returnPoints=False))
-        if defects is None:
-            return None
-        index, depth = defects[:, 0, 2], defects[:, 0, 3] / 256
-        deepest = int(np.argmax(depth))
-        if depth[deepest] < 0.28 * self.min_px:
-            return None
-
-        pts = contour[:, 0]
-        start = pts[index[deepest]]
-        along = np.abs(np.arange(len(pts)) - index[deepest])
-        far = np.minimum(along, len(pts) - along) > 0.6 * self.min_px
-        if not far.any():
-            return None
-        # Prefer ending the cut in another notch; otherwise take the shortest way across.
-        reach = np.hypot(*(pts - start).T).astype(np.float64)
-        reach[~far] = np.inf
-        nearest = int(np.argmin(reach))
-        reward = reach.copy()
-        reward[index] -= np.where(depth > 2, 3 * depth, 0)
-        end = int(np.argmin(reward))
-        if reach[end] > 1.7 * reach[nearest]:
-            end = nearest
-        return self._sever(blob, start, pts[end])
-
-    def _cut_seam(self, blob: np.ndarray, gradient: np.ndarray) -> list[np.ndarray] | None:
-        """Flush neighbours leave a seam: an edge running unbroken from top to bottom of the blob.
-
-        The strongest near-vertical path is found by dynamic programming, as in
-        seam carving, so it may lean with perspective.
-        """
-        h, w = blob.shape
-        margin = int(self.min_px)
-        if w < 2 * margin + 4:
-            return None
-        rows = max(h // _SEAM_STEP, 2)
-        solid = cv2.resize(blob.astype(np.float32), (w, rows), interpolation=cv2.INTER_AREA) > 0.5
-        edges = cv2.resize(gradient * blob, (w, rows), interpolation=cv2.INTER_AREA)
-        strength = np.where(solid, edges, 0.5).astype(np.float32)
-        if strength[:, margin : w - margin].max(axis=1).mean() < _SEAM_MEAN:
-            return None  # not even the best column of every row adds up to a seam
-
-        reach = 2
-        total, step = strength.copy(), np.zeros((rows, w), np.int8)
-        for r in range(1, rows):
-            padded = np.pad(total[r - 1], reach, constant_values=-1e3)
-            options = np.stack([padded[k : k + w] for k in range(2 * reach + 1)])
-            step[r] = options.argmax(axis=0) - reach
-            total[r] += options.max(axis=0)
-        path = np.empty(rows, int)
-        path[-1] = margin + int(np.argmax(total[-1, margin : w - margin]))
-        for r in range(rows - 1, 0, -1):
-            path[r - 1] = path[r] + step[r, path[r]]
-
-        inside = solid[np.arange(rows), path]
-        if inside.sum() < 0.6 * rows:
-            return None
-        along = strength[np.arange(rows), path][inside]
-        if along.mean() < _SEAM_MEAN or (along > 0.3).mean() < 0.85:
-            return None
-        border = np.interp(np.arange(h), np.linspace(0, h - 1, rows), path)
-        left = (blob * (np.arange(w)[None] < border[:, None])).astype(np.uint8)
-        return self._accept([left, blob - left])
-
-    def _sever(self, blob: np.ndarray, a: np.ndarray, b: np.ndarray) -> list[np.ndarray] | None:
-        cut = blob.copy()
-        cv2.line(cut, tuple(map(int, a)), tuple(map(int, b)), 0, 2)
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(cut, connectivity=4)
-        big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 0.4 * self.min_px**2]
-        return self._accept([(labels == i).astype(np.uint8) for i in big]) if len(big) > 1 else None
-
-    def _accept(self, parts: list[np.ndarray]) -> list[np.ndarray] | None:
-        sizes = [cv2.boundingRect(p)[2:] for p in parts]
-        return parts if all(min(s) >= self.min_px for s in sizes) else None
 
     def _describe(
         self, piece: np.ndarray, origin: tuple[int, int], shape: tuple[int, ...], touching: bool
@@ -238,13 +159,13 @@ class ObjectDetector:
         contours, _ = cv2.findContours(piece, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=origin)
         contour = max(contours, key=cv2.contourArea)[:, 0]
         x, y, w, h = cv2.boundingRect(contour)
-        if min(w, h) < 0.7 * self.min_px:
-            return None
-        # The lowest strip of the outline is where the near face meets the belt.
+        if min(cv2.minAreaRect(contour)[1]) < 0.9 * self.min_px:
+            return None  # a scuff or a streak, too thin to be an object
+        # The lowest part of the outline is where the near face meets the belt.
         bottom = y + h - origin[1]
-        strip = piece[max(0, bottom - max(4, round(10 * self.ppm))) : bottom]
-        columns = strip.sum(axis=0).astype(np.float64)
-        u = origin[0] + float((columns * (np.arange(len(columns)) + 0.5)).sum() / columns.sum())
+        strip = piece[max(0, bottom - max(4, round(_CONTACT_MM * self.ppm))) : bottom] > 0
+        middle = (strip.argmax(axis=1) + strip.shape[1] - 1 - strip[:, ::-1].argmax(axis=1)) / 2
+        u = origin[0] + 0.5 + float(np.median(middle[strip.any(axis=1)]))
         height = shape[0]
         return Detection(
             contour=contour,
@@ -262,15 +183,3 @@ class ObjectDetector:
 def _disc(size: int) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
-
-def _seam_edges(patch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Where one object might end and the next begin, 0..1, along and across the belt.
-
-    Across the belt only a change of hue counts: every box already shows a
-    brightness edge there, between its top and its near side.
-    """
-    log = cv2.LUT(patch, _LOG)
-    along = np.abs(cv2.Scharr(log, cv2.CV_32F, 1, 0)).max(axis=2)
-    hue = cv2.transform(log, _OPPONENT[1:])
-    across = np.abs(cv2.Scharr(hue, cv2.CV_32F, 0, 1)).max(axis=2)
-    return np.clip(along / 5.8, 0, 1), np.clip(across / 5.8, 0, 1)

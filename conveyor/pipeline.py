@@ -12,6 +12,7 @@ from .detect import ObjectDetector
 from .geometry import BeltGeometry
 from .linescan import LineScan
 from .monitor import LineMonitor
+from .separate import Separator
 from .track import Track, Tracker
 from .types import FrameResult, ObjectMotion, ObjectState
 
@@ -28,7 +29,8 @@ class Pipeline:
         self.geometry = BeltGeometry(cfg.calibration, (frame.shape[1], frame.shape[0]), cfg.px_per_mm)
         size, ppm = self.geometry.size, self.geometry.ppm
         self._belt = BeltSpeedEstimator(ppm, size, cfg.max_speed_mm_s)
-        self._detector = ObjectDetector(size, ppm, cfg.min_object_mm, cfg.object_contrast)
+        separator = Separator(ppm, cfg.min_object_mm, self.geometry.camera_x_mm, self.geometry.camera_height_mm)
+        self._detector = ObjectDetector(size, ppm, cfg.min_object_mm, cfg.object_contrast, separator)
         self._tracker = Tracker(self.geometry.length_mm, cfg.line_mm, cfg.stop_speed_mm_s)
         self._scan = LineScan(self.geometry.width_mm, cfg.line_mm, ppm)
         self._monitor = LineMonitor(cfg.stop_speed_mm_s)
@@ -129,7 +131,7 @@ class Pipeline:
             speed_mm_s=tr.speed,
             motion=tr.motion,
             counted=tr.counted,
-            touching=d.touching,
+            touching=d.touching or tr.merged,
             age_s=t - tr.born_t,
             polygon_px=self.geometry.bird_points_to_image(self._outline(tr)),
             visible=tr.visible,
