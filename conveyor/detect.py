@@ -8,6 +8,7 @@ the visible belt and subtracted, so dimming or a sunbeam is not an object.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -20,6 +21,9 @@ _BRIGHTER, _DARKER, _HUE = 0.18, 0.32, 0.052  # smallest log-contrast that marks
 _GRAIN_MM = 4.0  # belt grain finer than this is averaged away before looking for objects
 _SPECK_MM, _GAP_MM, _SLIT_MM = 15.0, 12.0, 24.0  # dirt to drop, and gaps to bridge, in the mask
 _LOW_RES = 4
+_IDLE_MM, _COVERED_MM = 300.0, 1000.0  # belt travel after which a patch nobody claims, or any patch, is belt
+_JAMMED = 2
+_SAME_SIZE = 0.25
 _GAMMA = 2.2  # cameras compress brightness; this undoes it
 # Splits a log-colour difference into brightness (first row) and hue (the other two).
 _OPPONENT = np.array([[1 / 3, 1 / 3, 1 / 3], [2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
@@ -40,6 +44,15 @@ class Detection:
     touching: bool
 
 
+class Place(NamedTuple):
+    """Where an object is expected, and its usual size, mm."""
+
+    x: float
+    y: float
+    length: float
+    width: float
+
+
 class ObjectDetector:
     def __init__(
         self, size: tuple[int, int], ppm: float, min_object_mm: float, contrast: float, separator: Separator
@@ -51,11 +64,13 @@ class ObjectDetector:
         self._contrast = contrast
         self._belt: np.ndarray | None = None  # log appearance of bare belt, per pixel
         self._mask = np.zeros((size[1], size[0]), np.uint8)
-        self._parked = np.zeros((size[1], size[0]), np.float32)  # s a pixel has looked unlike belt
+        # How far the belt has run while each pixel looked like an object, mm: on its own, and at all.
+        self._idle = np.zeros((size[1], size[0]), np.float32)
+        self._covered = np.zeros_like(self._idle)
         self._start_level: float | None = None
 
-    def segment(self, bird: np.ndarray, dt: float, moving: bool, riding: np.ndarray) -> np.ndarray:
-        """Return the object mask. ``riding`` marks known objects, which never become background."""
+    def segment(self, bird: np.ndarray, dt: float, step_mm: float, known: np.ndarray) -> np.ndarray:
+        """Return the object mask. ``known`` marks tracked objects: 1 if they move, 2 if they are jammed."""
         log = cv2.LUT(cv2.GaussianBlur(bird, (5, 5), 0), _LOG)
         if self._belt is None:
             self._belt = _first_guess(log)
@@ -70,10 +85,10 @@ class ObjectDetector:
         self._mask = self._clean(
             (difference > self._contrast).astype(np.uint8), core=difference > 1.6 * self._contrast
         )
-        self._learn(log, offset, dt, moving, riding)
+        self._learn(log, offset, dt, abs(step_mm), known)
         return self._mask
 
-    def extract(self, mask: np.ndarray, bird: np.ndarray) -> list[Detection]:
+    def extract(self, mask: np.ndarray, bird: np.ndarray, settled: list[Place]) -> list[Detection]:
         """Turn the mask into one detection per object, separating those that touch."""
         detections: list[Detection] = []
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -81,12 +96,24 @@ class ObjectDetector:
             x, y, w, h = cv2.boundingRect(contour)
             blob = np.zeros((h, w), np.uint8)
             cv2.drawContours(blob, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
-            pieces = self._separator.split(blob, bird[y : y + h, x : x + w], (x, y))
+            if self._is_single(x, y, w, h, mask.shape[0], settled):
+                pieces = [blob]
+            else:
+                pieces = self._separator.split(blob, bird[y : y + h, x : x + w], (x, y))
             for piece in pieces:
                 found = self._describe(piece, (x, y), mask.shape, touching=len(pieces) > 1)
                 if found is not None:
                     detections.append(found)
         return detections
+
+    def _is_single(self, x: int, y: int, w: int, h: int, height: int, settled: list[Place]) -> bool:
+        """An object already known to be one thing stays one thing, whatever shadow falls across it."""
+        left, bottom = x / self.ppm, (height - y - h) / self.ppm
+        length, width = w / self.ppm, h / self.ppm
+        inside = [s for s in settled if 0 < s.x - left < length and 0 < s.y - bottom < width]
+        return len(inside) == 1 and all(
+            abs(now / usual - 1) < _SAME_SIZE for now, usual in ((length, inside[0].length), (width, inside[0].width))
+        )
 
     def _difference(self, diff: np.ndarray, bare: np.ndarray) -> np.ndarray:
         """How unlike the belt each pixel is; 1 is the threshold.
@@ -149,17 +176,19 @@ class ObjectDetector:
                 out[y : y + h, x : x + w] |= patch
         return out
 
-    def _learn(self, log: np.ndarray, offset: np.ndarray, dt: float, moving: bool, riding: np.ndarray) -> None:
+    def _learn(self, log: np.ndarray, offset: np.ndarray, dt: float, step_mm: float, known: np.ndarray) -> None:
         near = cv2.dilate(self._mask, np.ones((9, 9), np.uint8))
-        calm = 0.6 if moving else 5.0  # a stopped belt would print its stains into the model
-        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (riding == 0))
-        if moving:
-            # A patch that stays put while the belt runs under it is light, not an object.
-            self._parked += np.float32(dt)
-            self._parked[(near == 0) | (riding > 0)] = 0
-            stale = (self._parked > 1.2).astype(np.uint8)
-            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale)
-        self._belt[riding > 0] += (1 - np.exp(-dt / 0.6)) * offset
+        calm = 0.6 if step_mm > 0.3 else 5.0  # s; a stopped belt would print its stains into the model
+        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (known == 0))
+        self._belt[known > 0] += (1 - np.exp(-dt / 0.6)) * offset
+
+        # Objects come and go. What stays put while the belt runs on underneath is light, or a mistake.
+        self._idle += np.float32(step_mm)
+        self._idle[(near == 0) | (known > 0)] = 0
+        self._covered += np.float32(step_mm)
+        self._covered[(near == 0) | (known == _JAMMED)] = 0
+        stale = ((self._idle > _IDLE_MM) | (self._covered > _COVERED_MM)).astype(np.uint8)
+        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale)
 
     def _describe(
         self, piece: np.ndarray, origin: tuple[int, int], shape: tuple[int, ...], touching: bool
@@ -194,7 +223,7 @@ def _first_guess(log: np.ndarray) -> np.ndarray:
     rows = np.median(log, axis=1)
     broad = median_filter(rows, size=(int(0.6 * len(rows)) | 1, 1), mode="nearest")
     light, *hue = (_OPPONENT @ (rows - broad).T)
-    crowded = (np.abs(light) > 0.15) | (np.hypot(*hue) > 0.03)
+    crowded = (np.abs(light) > 0.25) | (np.hypot(*hue) > 0.05)
     rows[crowded] = broad[crowded]
     return np.repeat(rows[:, None].astype(np.float32), log.shape[1], axis=1)
 

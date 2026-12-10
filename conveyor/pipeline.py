@@ -35,7 +35,7 @@ class Pipeline:
         self._scan = LineScan(self.geometry.width_mm, cfg.line_mm, ppm)
         self._monitor = LineMonitor(cfg.stop_speed_mm_s)
         self._mask = np.zeros((size[1], size[0]), np.uint8)
-        self._riding = np.zeros_like(self._mask)
+        self._known = np.zeros_like(self._mask)
         self._travel = 0.0
         self._t0, self._last_t = t, t - 0.04
 
@@ -56,10 +56,10 @@ class Pipeline:
         self._travel += speed * dt
         self._scan.advance(bird, speed * dt)
 
-        self._mask = self._detector.segment(bird, dt, moving, self._riding)
-        detections = self._detector.extract(self._mask, bird)
+        self._mask = self._detector.segment(bird, dt, speed * dt, self._known)
+        detections = self._detector.extract(self._mask, bird, self._tracker.settled(speed * dt))
         crossed = self._tracker.update(detections, t, dt, self._travel, speed)
-        self._riding = self._riding_mask()
+        self._known = self._known_objects()
         self._count += len(crossed)
         for tr in crossed:
             self._scan.mark(tr.id)
@@ -114,10 +114,13 @@ class Pipeline:
         shift = round((tr.x - tr.det.x_mm) * self.geometry.ppm)
         return (tr.det.contour + [shift, 0]).astype(np.int32)
 
-    def _riding_mask(self) -> np.ndarray:
+    def _known_objects(self) -> np.ndarray:
+        """Where tracked objects are, for the detector: 1 if moving, 2 if jammed."""
         mask = np.zeros_like(self._mask)
-        riding = [self._outline(tr) for tr in self._tracker.tracks if tr.confirmed or tr.x - tr.born_x > 15]
-        cv2.drawContours(mask, riding, -1, 1, cv2.FILLED)
+        for tr in self._tracker.tracks:
+            if tr.confirmed or tr.x - tr.born_x > 15:
+                value = 2 if tr.motion is ObjectMotion.JAMMED else 1
+                cv2.drawContours(mask, [self._outline(tr)], -1, value, cv2.FILLED)
         return cv2.dilate(mask, np.ones((31, 31), np.uint8))  # wide enough to take in their shadows
 
     def _export(self, tr: Track, t: float) -> ObjectState:

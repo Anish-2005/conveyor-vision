@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from .detect import Detection
+from .detect import Detection, Place
 from .types import ObjectMotion
 
 _GATE_MM, _GATE_Y_MM = 55.0, 40.0
@@ -21,6 +21,7 @@ _SPEED_WINDOW_S = 0.6
 _CONFIRM_HITS = 8
 _MIN_EVIDENCE = 0.3  # how clearly an object must lately have been seen on its own to be counted
 _EVIDENCE_MM = 250.0  # "lately", in belt travel, so that a stopped belt forgets nothing
+_SETTLED_HITS = 14
 _CONFIRM_TRAVEL_MM = 40.0  # carried this far by the belt before it is believed
 _SUDDEN_TRAVEL_MM = 200.0  # the same, for something that appears in mid-belt instead of riding in
 _COAST_S = 2.0
@@ -72,6 +73,14 @@ class Tracker:
         self._line = line_mm
         self._stop_speed = stop_speed_mm_s
         self._next_id = 1
+
+    def settled(self, step_mm: float) -> list[Place]:
+        """Where each well-known object should be after the belt moves on, and how big it is."""
+        return [
+            Place(tr.x + step_mm, tr.y, float(tr.size[0]), float(tr.size[1]))
+            for tr in self.tracks
+            if tr.confirmed and tr.size is not None and tr.hits > _SETTLED_HITS
+        ]
 
     def update(
         self, detections: list[Detection], t: float, dt: float, travel: float, belt_speed: float
