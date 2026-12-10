@@ -6,7 +6,9 @@ One CCTV camera, slightly off-angle, watching a conveyor belt. Three numbers for
 2. **Speed of each object**
 3. **Speed of the belt itself**
 
-![The live dashboard](docs/dashboard.png)
+![The live dashboard](docs/dashboard.jpg)
+
+▶ **[Watch it run](docs/demo.mp4)** (80 seconds, recorded live)
 
 No GPU, no training data and no markers on the belt. It runs on an ordinary plant PC.
 
@@ -43,6 +45,7 @@ camera ─► top-down view ─► belt speed ─┐
 | Flatten | Four clicked points turn the angled picture into a top-down view in millimetres | [geometry.py](conveyor/geometry.py) |
 | Belt speed | Correlates the rubber's own texture between frames, with objects masked out | [belt.py](conveyor/belt.py) |
 | Find objects | Anything that does not look like belt once the current lighting is divided out | [detect.py](conveyor/detect.py) |
+| Separate | Splits objects that touch, at notches in the outline and seams between them | [separate.py](conveyor/separate.py) |
 | Follow and count | Predicts each object from the belt's travel; counts it once as it crosses the line | [track.py](conveyor/track.py) |
 | Audit | Builds the "unrolled belt": one undistorted picture of everything that was counted | [linescan.py](conveyor/linescan.py) |
 
@@ -62,20 +65,39 @@ Two ideas carry most of the weight:
 | Belt slows or stops | The belt model only learns where there is no object, so a parked object never fades into the background, and one resting on the line is counted once |
 | Changing light | Visible belt acts as the light meter: dimming, flicker and sunbeams are divided out before detection |
 | Object jams or slips | Its speed is compared with the belt's, and an alert is raised |
-| Off-angle view of tall objects | Position is taken where the object meets the belt, the one part of the outline perspective does not shift |
+| Tall objects look too fast | Their tops are nearer the camera. Nothing outruns the belt it rides on, so each object's own ride calibrates the effect away |
+| Dirt and stains on the belt | Detection adapts to how grubby the belt is, and only counts what the belt has demonstrably carried in |
 | Camera drops frames | Speeds use capture time, never frame counts |
 
 ## Results
 
-See [docs/benchmark.md](docs/benchmark.md). The test footage is a rendered recreation of the line, so the true count and
-speeds are known exactly for every frame. Reproduce it with `python -m sim.render --all` and `python -m bench.evaluate`.
+Eleven clips, six minutes, 179 objects, each clip built around one difficulty:
+
+| | |
+|---|---|
+| Demo clip (all difficulties in one) | **36 of 36** counted, none missed, none extra |
+| All eleven clips | **173 of 179** found, 6 missed, 5 counted that should not have been |
+| Belt speed | within **0.8 %** on average |
+| Speed of each object | within **1.6 %** on average |
+| Processing | **21 ms** a frame on a laptop: 44 fps, against 25 from the camera |
+
+![Belt speed, measured against truth](docs/belt_speed.png)
+
+Most misses are in one clip where *every* object touches another, including identical boxes side by side. Full table:
+[docs/benchmark.md](docs/benchmark.md).
+
+**The test footage is rendered, not filmed**: a recreation of the line in which the true count and speeds are known
+exactly for every frame. The system was tuned on three of the clips (`demo`, `touching`, `uneven`); the other eight were
+only used to check it. Reproduce with `python -m sim.render --all` and `python -m bench.evaluate`.
 
 ## Limits
 
 - The speed is only as accurate as the tape measure used for calibration: 1 % wrong there is 1 % wrong here.
 - A belt with no visible texture at all gives nothing to correlate. The system then falls back to the objects' speed and
   shows low confidence.
-- Objects stacked on top of each other look like one object from a single camera.
+- Objects stacked on top of each other look like one object from a single camera. So do identical boxes lying exactly
+  flush side by side.
+- A patch of light that happens to travel along at the speed of the belt can be mistaken for an object.
 - Not yet tested on a real factory line. The rendered footage is realistic, but it is not a substitute for that.
 
 ## Layout
