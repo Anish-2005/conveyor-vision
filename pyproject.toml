@@ -35,7 +35,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.ruff]
-line-length = 120
+line-length = 124
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

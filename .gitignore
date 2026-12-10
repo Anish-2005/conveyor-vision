@@ -9,3 +9,9 @@ dist/
 .coverage
 .vscode/
 .idea/
+
+# rendered footage: regenerate with python -m sim.render
+samples/*
+!samples/demo.mp4
+!samples/demo.truth.json
+.*.tmp*

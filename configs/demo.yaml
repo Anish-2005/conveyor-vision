@@ -1,0 +1,12 @@
+name: Line 1
+source: samples/demo.mp4
+count_line_mm: 720.0
+calibration:
+  image_points:
+  - [96.0, 574.39]
+  - [1184.0, 474.06]
+  - [1075.77, 209.61]
+  - [140.7, 281.09]
+  length_mm: 1200.0
+  width_mm: 400.0
+  image_size: [1280, 720]
