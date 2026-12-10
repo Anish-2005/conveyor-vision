@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import cv2
@@ -112,6 +113,7 @@ class Runner:
         from .sources import open_source
 
         keep_pace()
+        encoder = ThreadPoolExecutor(1, "encoder")
         try:
             pipeline = Pipeline(self.cfg)
             self._source = source = open_source(self.source_spec, realtime=True, loop=self.loop)
@@ -123,6 +125,7 @@ class Runner:
             }
             self.status = "running"
             birdseye_due = linescan_due = 0.0
+            encoding: Future[None] | None = None
             for _, t, frame in source:
                 if self.stopping:
                     break
@@ -132,23 +135,30 @@ class Runner:
                     pipeline.reset_count()
                     self.counted.clear()
                 result = pipeline.process(frame, t)
-                jpeg = _encode(draw_overlay(frame, result, pipeline))
+                picture = draw_overlay(frame, result, pipeline)
                 if started >= linescan_due:
                     linescan_due = started + 1 / LINESCAN_HZ
                     self.linescan_jpeg = _encode(pipeline.linescan_image())
                 if started >= birdseye_due:
                     birdseye_due = started + 1 / BIRDSEYE_HZ
                     self.birdseye_jpeg = _encode(pipeline.birdseye_image())
-                self._publish(result, jpeg, started)
+                if encoding is not None:
+                    encoding.result()
+                encoding = encoder.submit(self._publish, result, picture, started)
+            if encoding is not None:
+                encoding.result()
             self.status = "ended"
         except Exception as exc:
             log.exception("Vision thread stopped")
             self.status, self.error = "error", str(exc)
         finally:
+            encoder.shutdown()
             if self._source is not None:
                 self._source.close()
 
-    def _publish(self, result: FrameResult, jpeg: bytes, started: float) -> None:
+    def _publish(self, result: FrameResult, picture: np.ndarray, started: float) -> None:
+        """Runs on its own thread, so that compressing one picture overlaps with analysing the next."""
+        jpeg = _encode(picture)
         latest = result.to_dict()
         now = time.perf_counter()
         with self._new_frame:

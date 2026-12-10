@@ -62,7 +62,7 @@ class BeltSpeedEstimator:
 
     def _texture(self, gray: np.ndarray, free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         g = gray.astype(np.float32)
-        detail = cv2.GaussianBlur(g, (0, 0), 1.0) - cv2.GaussianBlur(g, (0, 0), 7.0)
+        detail = cv2.GaussianBlur(g, (5, 5), 1.0) - cv2.blur(g, (21, 21))
         detail = np.clip(detail, -20, 20)[::_ROW_STEP]
         return detail, free[::_ROW_STEP].astype(np.float32)
 

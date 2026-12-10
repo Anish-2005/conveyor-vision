@@ -120,7 +120,8 @@ class ObjectDetector:
 
         A grubby or badly lit belt is noisier, so it takes more to stand out from it.
         """
-        parts = cv2.GaussianBlur(cv2.transform(diff, _OPPONENT), (0, 0), _GRAIN_MM * self.ppm)
+        grain = _odd(4 * _GRAIN_MM * self.ppm)
+        parts = cv2.GaussianBlur(cv2.transform(diff, _OPPONENT), (grain, grain), _GRAIN_MM * self.ppm)
         light, hue_a, hue_b = cv2.split(parts)
         hue = cv2.magnitude(hue_a, hue_b)
         sample = bare[::4, ::4]
@@ -129,8 +130,8 @@ class ObjectDetector:
             noise = 1.48 * float(np.median(np.abs(light[::4, ::4][sample])))
             hue_noise = float(np.median(hue[::4, ::4][sample]))
         brighter, darker = max(_BRIGHTER, 4 * noise), max(_DARKER, 5 * noise)
-        light = np.where(light > 0, light / brighter, light / darker)
-        return cv2.magnitude(light, hue / max(_HUE, 4 * hue_noise))
+        light = np.maximum(light * (1 / brighter), light * (-1 / darker))
+        return cv2.magnitude(light, hue * (1 / max(_HUE, 4 * hue_noise)))
 
     # -- lighting and background ------------------------------------------------
 
@@ -180,15 +181,17 @@ class ObjectDetector:
         near = cv2.dilate(self._mask, np.ones((9, 9), np.uint8))
         calm = 0.6 if step_mm > 0.3 else 5.0  # s; a stopped belt would print its stains into the model
         cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (known == 0))
-        self._belt[known > 0] += (1 - np.exp(-dt / 0.6)) * offset
+        drift = np.r_[(1 - np.exp(-dt / 0.6)) * offset, 0]
+        cv2.add(self._belt, drift, dst=self._belt, mask=known)
 
         # Objects come and go. What stays put while the belt runs on underneath is light, or a mistake.
-        self._idle += np.float32(step_mm)
-        self._idle[(near == 0) | (known > 0)] = 0
-        self._covered += np.float32(step_mm)
-        self._covered[(near == 0) | (known == _JAMMED)] = 0
-        stale = ((self._idle > _IDLE_MM) | (self._covered > _COVERED_MM)).astype(np.uint8)
-        cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale)
+        clear = near == 0
+        for travel, reset in ((self._idle, clear | (known > 0)), (self._covered, clear | (known == _JAMMED))):
+            travel += np.float32(step_mm)
+            np.copyto(travel, 0, where=reset)
+        stale = (self._idle > _IDLE_MM) | (self._covered > _COVERED_MM)
+        if stale.any():
+            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale.astype(np.uint8))
 
     def _describe(
         self, piece: np.ndarray, origin: tuple[int, int], shape: tuple[int, ...], touching: bool

@@ -356,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     print(text_table(rows))
 
     # Alone, after the pool has gone: contention would distort the timing.
+    keep_pace()
     timing = measure_speed("demo") if "demo" in scenarios else None
     if timing:
         print(f"\n{speed_line(timing)}\n{timing['machine']}")

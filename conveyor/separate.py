@@ -13,6 +13,9 @@ that keeps showing up.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import cached_property
+
 import cv2
 import numpy as np
 
@@ -30,6 +33,33 @@ _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
 _HUE = np.array([[2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
 
 
+class _Edges:
+    """Edges in a picture, 0..1. Costly, and most blobs are too small to need them, so worked out on request."""
+
+    def __init__(self, picture: np.ndarray):
+        self._picture = picture
+
+    @cached_property
+    def _log(self) -> np.ndarray:
+        return cv2.LUT(self._picture, _LOG)
+
+    @cached_property
+    def hue(self) -> np.ndarray:
+        return cv2.transform(self._log, _HUE)
+
+    # Averaging along the seam before taking the size keeps grain from looking like an edge.
+
+    @cached_property
+    def end_to_end(self) -> np.ndarray:
+        edge = np.abs(cv2.blur(cv2.Scharr(self._log, cv2.CV_32F, 1, 0), (1, 5))).max(axis=2)
+        return np.minimum(edge / 1.2, 1)
+
+    @cached_property
+    def side_by_side(self) -> np.ndarray:
+        edge = np.abs(cv2.blur(cv2.Scharr(self.hue, cv2.CV_32F, 0, 1), (5, 1))).max(axis=2)
+        return np.ascontiguousarray(np.minimum(edge / 2.5, 1).T)
+
+
 class Separator:
     def __init__(self, geometry: BeltGeometry, min_object_mm: float):
         x, y, height = geometry.camera
@@ -40,24 +70,17 @@ class Separator:
 
     def split(self, blob: np.ndarray, picture: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray]:
         """Masks of the individual objects in ``blob``. ``corner`` is its top left in the top-down view."""
-        log = cv2.LUT(picture, _LOG)
-        hue = cv2.transform(log, _HUE)
-        # Averaging along the seam before taking the size keeps grain from looking like an edge.
-        ends = np.abs(cv2.blur(cv2.Scharr(log, cv2.CV_32F, 1, 0), (1, 5))).max(axis=2) / 1.2
-        sides = np.abs(cv2.blur(cv2.Scharr(hue, cv2.CV_32F, 0, 1), (5, 1))).max(axis=2) / 2.5
-        return self._split(blob, np.minimum(ends, 1), np.minimum(sides, 1), hue, corner)
+        return self._split(blob, _Edges(picture), corner)
 
-    def _split(
-        self, blob: np.ndarray, ends: np.ndarray, sides: np.ndarray, hue: np.ndarray, corner: tuple[int, int]
-    ) -> list[np.ndarray]:
+    def _split(self, blob: np.ndarray, edges: _Edges, corner: tuple[int, int]) -> list[np.ndarray]:
         parts = (
             self._at_notch(blob, corner)
-            or self._at_seam(blob, ends, corner)
-            or self._at_colour_change(blob, sides, hue, corner)
+            or self._at_seam(blob, edges, corner)
+            or self._at_colour_change(blob, edges, corner)
         )
         if not parts:
             return [blob]
-        return [piece for part in parts for piece in self._split(part, ends, sides, hue, corner)]
+        return [piece for part in parts for piece in self._split(part, edges, corner)]
 
     def _side_faces(self, blob: np.ndarray, corner: tuple[int, int]) -> tuple[float, float, float]:
         """Widest side face the camera could be seeing upstream, downstream and on the near side.
@@ -106,11 +129,13 @@ class Separator:
         big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 0.4 * self._min_px**2]
         return self._plausible([(labels == i).astype(np.uint8) for i in big], corner)
 
-    def _at_seam(self, blob: np.ndarray, edges: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray] | None:
+    def _at_seam(self, blob: np.ndarray, edges: _Edges, corner: tuple[int, int]) -> list[np.ndarray] | None:
         upstream, downstream, _ = self._side_faces(blob, corner)
-        return self._plausible(self._trace(blob, edges, upstream, downstream), corner)
+        return self._plausible(self._trace(blob, lambda: edges.end_to_end, upstream, downstream), corner)
 
-    def _trace(self, blob: np.ndarray, edges: np.ndarray, skip_left: float, skip_right: float) -> list[np.ndarray]:
+    def _trace(
+        self, blob: np.ndarray, edges: Callable[[], np.ndarray], skip_left: float, skip_right: float
+    ) -> list[np.ndarray]:
         """Cut along the strongest straight edge that runs down through the top face."""
         x, y, w, h = cv2.boundingRect(blob)
         first, last = int(1.2 * self._min_px + skip_left), w - int(1.2 * self._min_px + skip_right)
@@ -119,7 +144,7 @@ class Separator:
             return []
         inner = blob[y : y + h, x : x + w]
         # Where the neighbours differ in height, the seam runs on along the outline of the taller one.
-        strength = edges[y : y + h, x : x + w] * cv2.dilate(inner, np.ones((5, 5), np.uint8))
+        strength = edges()[y : y + h, x : x + w] * cv2.dilate(inner, np.ones((5, 5), np.uint8))
         if strength[:rows, first:last].max(axis=1).mean() < _SEAM_MEAN:
             return []  # not even the best column of every row adds up to a seam
         # On a dark or grainy object edges are everywhere, so a seam has to stand out from those.
@@ -143,16 +168,14 @@ class Separator:
         left[y : y + h] *= np.arange(blob.shape[1])[None] < border[:, None]
         return [left, blob - left]
 
-    def _at_colour_change(
-        self, blob: np.ndarray, edges: np.ndarray, hue: np.ndarray, corner: tuple[int, int]
-    ) -> list[np.ndarray] | None:
+    def _at_colour_change(self, blob: np.ndarray, edges: _Edges, corner: tuple[int, int]) -> list[np.ndarray] | None:
         near = self._side_faces(blob, corner)[2]
-        turned = self._trace(np.ascontiguousarray(blob.T), np.ascontiguousarray(edges.T), 0, near)
+        turned = self._trace(np.ascontiguousarray(blob.T), lambda: edges.side_by_side, 0, near)
         parts = self._plausible([np.ascontiguousarray(p.T) for p in turned], corner)
         if parts is None:
             return None
         # A crate's walls draw lines as well, but both sides of them are the same colour.
-        a, b = (np.median(hue[p > 0], axis=0) for p in parts)
+        a, b = (np.median(edges.hue[p > 0], axis=0) for p in parts)
         return parts if np.hypot(*(a - b)) > _SEAM_HUE else None
 
     def _plausible(self, parts: list[np.ndarray], corner: tuple[int, int]) -> list[np.ndarray] | None:
