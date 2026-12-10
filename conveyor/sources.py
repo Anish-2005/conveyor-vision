@@ -68,7 +68,8 @@ class FileSource(Source):
             raise OSError(f"cannot decode video file: {self._path}")
         return cap
 
-    def _read(self) -> np.ndarray | None:
+    def _read(self) -> tuple[float, np.ndarray] | None:
+        """The next frame and its own timestamp: phones do not space their frames evenly."""
         with self._lock:
             if self._cap is None:
                 return None
@@ -77,13 +78,18 @@ class FileSource(Source):
                 self._cap.release()
                 self._cap = self._open()
                 ok, frame = self._cap.read()
-            return frame if ok else None
+            return (self._cap.get(cv2.CAP_PROP_POS_MSEC) / 1000, frame) if ok else None
 
     def __iter__(self) -> Iterator[Frame]:
         start = time.perf_counter()
         index = 0
-        while (frame := self._read()) is not None:
-            t = index / self.fps  # keeps rising across loops
+        t = previous = -1 / self.fps
+        while (read := self._read()) is not None:
+            stamp, frame = read
+            step = stamp - previous
+            # A missing stamp, or the jump back to the start of a loop, counts as one ordinary frame.
+            t += step if 0 < step < 10 else 1 / self.fps
+            t, previous = max(t, 0.0), stamp
             if self._realtime:
                 wait = start + t - time.perf_counter()
                 if wait > 0:

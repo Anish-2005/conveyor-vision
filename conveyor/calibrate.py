@@ -29,6 +29,7 @@ VIEW_SIZE = (960, 540)  # largest camera panel on screen
 PREVIEW_HEIGHT = 340
 GRAB_RADIUS = 16  # screen pixels
 GRID_MM = 100
+BIRDSEYE_WIDTH = 720  # pixels along the belt in the measured top-down view
 CAMERA_SETTLE_S = 1.0  # let a live camera's exposure settle before using a frame
 
 INK, ACCENT, WARNING = (235, 235, 235), (80, 200, 255), (90, 90, 255)
@@ -236,7 +237,9 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.out)
         config.calibration = calibration
     else:
-        config = Config(calibration)
+        # About the same detail whatever the size of the set-up, from a table top to a factory.
+        detail = float(np.clip(BIRDSEYE_WIDTH / args.length_mm, 0.3, 3.0))
+        config = Config(calibration, px_per_mm=round(detail, 3))
     config.source = args.source
     config.count_line_mm = args.count_line_mm
     args.out.parent.mkdir(parents=True, exist_ok=True)

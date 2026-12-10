@@ -113,3 +113,29 @@ def test_closing_wakes_a_waiting_consumer(camera):
 
 def test_credentials_stay_out_of_the_log(camera):
     assert "secret" not in camera._name
+
+
+def test_unevenly_spaced_frames_keep_their_own_times(clip, monkeypatch):
+    """Phones record at a varying rate; counting frames would give the wrong speeds."""
+    stamps = [0, 33, 100, 133, 250]
+
+    class Phone:
+        def __init__(self):
+            self.frame = -1
+
+        def isOpened(self):  # noqa: N802
+            return True
+
+        def read(self):
+            self.frame += 1
+            return self.frame < len(stamps), np.zeros((4, 4, 3), np.uint8)
+
+        def get(self, prop):
+            return stamps[self.frame] if prop == cv2.CAP_PROP_POS_MSEC else 25
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(sources.cv2, "VideoCapture", lambda path: Phone())
+    with open_source(str(clip), realtime=False) as source:
+        assert [t for _, t, _ in source] == pytest.approx([s / 1000 for s in stamps])
