@@ -1,0 +1,158 @@
+"""Follow objects and count them once each.
+
+The belt's own travel is the prediction: between frames an object should have
+moved exactly as far as the belt did. That keeps identities through stops,
+restarts and brief occlusions, and makes an object that disobeys (a jam) stand
+out by itself.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from .detect import Detection
+from .types import ObjectMotion
+
+_GATE_MM = 55.0
+_SPEED_WINDOW_S = 0.6
+_CONFIRM_HITS = 6
+_CONFIRM_TRAVEL_MM = 40.0
+_COAST_S = 2.0
+_HELD = (ObjectMotion.JAMMED, ObjectMotion.SLIPPING)
+
+
+@dataclass
+class Track:
+    det: Detection
+    x: float
+    y: float
+    born_t: float
+    born_x: float
+    born_travel: float
+    last_seen: float
+    id: int = 0  # given once the object is confirmed
+    hits: int = 1
+    frames: int = 1
+    counted: bool = False
+    visible: bool = True
+    speed: float | None = None
+    motion: ObjectMotion = ObjectMotion.MEASURING
+    trail: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=64))  # (t, x)
+    _lag_since: float | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        return self.id > 0
+
+
+class Tracker:
+    def __init__(self, length_mm: float, line_mm: float, stop_speed_mm_s: float):
+        self.tracks: list[Track] = []
+        self._length = length_mm
+        self._line = line_mm
+        self._stop_speed = stop_speed_mm_s
+        self._next_id = 1
+
+    def update(
+        self, detections: list[Detection], t: float, dt: float, travel: float, belt_speed: float
+    ) -> list[Track]:
+        """Advance one frame; return the objects that crossed the counting line in it."""
+        for tr in self.tracks:
+            tr.frames += 1
+            tr.x += tr.speed * dt if tr.motion in _HELD and tr.speed is not None else belt_speed * dt
+        self._associate(detections, t, travel)
+
+        crossed = []
+        for tr in self.tracks:
+            self._measure(tr, t)
+            tr.motion = self._classify(tr, t, belt_speed)
+            self._confirm(tr, travel)
+            if tr.confirmed and not tr.counted and tr.born_x < self._line <= tr.x:
+                tr.counted = True
+                crossed.append(tr)
+        self.tracks = [tr for tr in self.tracks if self._alive(tr, t)]
+        return sorted(crossed, key=lambda tr: -tr.x)
+
+    def _associate(self, detections: list[Detection], t: float, travel: float) -> None:
+        unmatched = set(range(len(detections)))
+        if self.tracks and detections:
+            dx0 = np.array([d.x_mm for d in detections])
+            dy0 = np.array([d.y_mm for d in detections])
+            predicted = np.array([tr.x for tr in self.tracks])[:, None]
+            # An object that has just snagged is where it was, not where the belt would have put it.
+            held = np.array([tr.trail[-1][1] if tr.trail else tr.x for tr in self.tracks])[:, None]
+            dx = np.minimum(np.abs(predicted - dx0), np.abs(held - dx0) + 5)
+            dy = np.abs(np.array([tr.y for tr in self.tracks])[:, None] - dy0)
+            known = np.array([tr.confirmed for tr in self.tracks])[:, None]
+            cost = np.where((dx > _GATE_MM) | (dy > _GATE_MM), 1e4, dx + 0.6 * dy - 8 * known)
+            for r, c in zip(*linear_sum_assignment(cost)):
+                if cost[r, c] < 1e4:
+                    self._hit(self.tracks[r], detections[c], t)
+                    unmatched.discard(int(c))
+        for tr in self.tracks:
+            tr.visible = tr.last_seen == t
+        for c in sorted(unmatched):
+            d = detections[c]
+            self.tracks.append(
+                Track(d, d.x_mm, d.y_mm, born_t=t, born_x=d.x_mm, born_travel=travel, last_seen=t)
+            )
+
+    @staticmethod
+    def _hit(tr: Track, d: Detection, t: float) -> None:
+        tr.det, tr.x, tr.y = d, d.x_mm, 0.7 * tr.y + 0.3 * d.y_mm
+        tr.hits += 1
+        tr.last_seen = t
+        if d.clipped:
+            tr.trail.clear()  # a half-visible object has no reliable position
+        tr.trail.append((t, d.x_mm))
+
+    def _confirm(self, tr: Track, travel: float) -> None:
+        """Only something the belt has demonstrably carried is an object."""
+        if tr.confirmed or tr.hits < _CONFIRM_HITS or tr.hits < 0.5 * tr.frames:
+            return
+        moved, belt_moved = tr.x - tr.born_x, travel - tr.born_travel
+        if moved > _CONFIRM_TRAVEL_MM and 0.35 * belt_moved < moved < 1.8 * belt_moved:
+            tr.id = self._next_id
+            self._next_id += 1
+
+    @staticmethod
+    def _measure(tr: Track, t: float) -> None:
+        pts = [p for p in tr.trail if p[0] >= t - _SPEED_WINDOW_S]
+        if tr.visible and len(pts) >= 5 and pts[-1][0] - pts[0][0] > 0.25:
+            time, x = np.array(pts).T
+            slope, error = _fit(time, x)
+            good = np.abs(error) < 6
+            tr.speed = _fit(time[good], x[good])[0] if 5 <= good.sum() < len(x) else slope
+        elif t - tr.last_seen > 0.5:
+            tr.speed = None
+
+    def _classify(self, tr: Track, t: float, belt_speed: float) -> ObjectMotion:
+        if tr.speed is None:
+            return ObjectMotion.MEASURING
+        if abs(belt_speed) < self._stop_speed:
+            tr._lag_since = None
+            return ObjectMotion.STOPPED
+        if belt_speed < 4 * self._stop_speed or tr.speed > 0.75 * belt_speed:
+            tr._lag_since = None
+            return ObjectMotion.RIDING
+        if tr._lag_since is None:
+            tr._lag_since = t
+        if t - tr._lag_since < 0.7:  # the belt itself may only just have changed speed
+            return tr.motion if tr.motion in _HELD else ObjectMotion.RIDING
+        return ObjectMotion.JAMMED if tr.speed < 0.2 * belt_speed else ObjectMotion.SLIPPING
+
+    def _alive(self, tr: Track, t: float) -> bool:
+        unseen = t - tr.last_seen
+        if tr.x > self._length + 20 or (tr.x > self._length - 60 and unseen > 0.2):
+            return False
+        return unseen < (_COAST_S if tr.confirmed else 0.25)
+
+
+def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, np.ndarray]:
+    """Least-squares speed and the leftover error of each point."""
+    dt, dx = time - time.mean(), x - x.mean()
+    slope = float(dt @ dx / (dt @ dt))
+    return slope, dx - slope * dt
