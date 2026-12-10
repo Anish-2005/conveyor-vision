@@ -20,8 +20,11 @@ from scipy import fft as sfft
 _TARGET_SHIFT_PX = 14.0  # displacement at which sub-pixel error becomes negligible
 _MAX_LAG = 6
 _ROW_STEP = 2
-_TRUST = 0.45  # average confidence above which no object can talk the belt out of its reading
-_OUTRUN_FRAMES = 6
+_TRUST = 0.8  # average confidence above which no object can talk the belt out of its reading
+_WITNESS_FRAMES = 8
+_MIN_CONFIDENCE = 0.12
+_MAX_ACCELERATION = 3000.0  # mm/s2, an emergency stop and more
+_FLIP_S = 0.5
 
 
 @dataclass(slots=True)
@@ -50,10 +53,12 @@ class BeltSpeedEstimator:
         self._speed = 0.0
         self._var = 1e6
         self._crawl = 0.03 * size[0] / ppm  # mm/s; differences below this mean nothing
-        self._trust = _TRUST
+        self._trust = 0.5
         self._outrun = 0
         self._aliased = False
-        self._protest = 0.0
+        self._agreed = 0
+        self._steady_at = 0.0  # when the belt last read much as it did before
+        self._jumped_at = -1.0
 
     def update(
         self,
@@ -72,7 +77,9 @@ class BeltSpeedEstimator:
             dt_frame = max(t - self._history[-1].t, 1e-3)
             ref = self._reference(dt_frame)
             measured, confidence = self._correlate(ref, snap)
-            if self._aliased and measured is not None and self._is_illusion(measured, confidence):
+            if measured is not None and self._is_illusion(
+                measured, confidence, movers, t
+            ):
                 measured, confidence = None, 0.0
             self._filter(measured, confidence, dt_frame, snap.t - ref.t, fallback)
         self._history.append(snap)
@@ -80,20 +87,32 @@ class BeltSpeedEstimator:
         self._learn_static(texture, weight)
         return BeltEstimate(self._speed, confidence, corrected)
 
-    def _is_illusion(self, measured: float, confidence: float) -> bool:
-        """Near the speed the objects showed, an aliased weave can be believed. Elsewhere it deceives."""
-        far = abs(measured - self._speed) > 0.12 * abs(self._speed) + self._crawl
-        self._protest += 0.04 * (confidence * far - self._protest)
-        if self._protest > 0.55:  # it insists, and with conviction: the objects must have been wrong
-            self._aliased, self._trust, self._protest = False, _TRUST, 0.0
+    def _is_illusion(self, measured: float, confidence: float, movers: float | None, t: float) -> bool:
+        """Whether a reading is one that no real belt could give."""
+        gap = abs(measured - self._speed)
+        if gap < 0.12 * abs(self._speed) + self._crawl:
+            if confidence > 0.3 and t - self._jumped_at < _FLIP_S:
+                self._aliased = True  # there and back in a blink: from now on, ask the objects
+            self._steady_at = t
             return False
-        return far
+        if self._aliased:
+            agrees = movers is not None and abs(measured - movers) < 0.12 * abs(movers) + self._crawl
+            self._agreed = self._agreed + 1 if agrees else 0
+            if self._agreed < _WITNESS_FRAMES:
+                return True
+            self._aliased, self._agreed = False, 0
+        elif confidence > _MIN_CONFIDENCE and gap > _MAX_ACCELERATION * (t - self._steady_at):
+            self._jumped_at = t
+            return True
+        if confidence > _MIN_CONFIDENCE:
+            self._jumped_at = -1.0
+        return False
 
     def _cross_check(self, confidence: float, movers: float | None) -> bool:
         self._trust += 0.04 * (confidence - self._trust)
         beaten = movers is not None and movers > 1.3 * abs(self._speed) + self._crawl
         self._outrun = self._outrun + 1 if beaten and self._trust < _TRUST else 0
-        if self._outrun < _OUTRUN_FRAMES:
+        if self._outrun < _WITNESS_FRAMES:
             return False
         self._speed, self._var = movers, 400.0
         self._aliased, self._outrun, self._trust = True, 0, 0.0
@@ -162,7 +181,7 @@ class BeltSpeedEstimator:
         """Scalar Kalman filter with a generous acceleration budget."""
         self._var = min(self._var + (500.0 * dt) ** 2, 1e6)
         sigma = 0.25 / self.ppm / baseline / max(conf, 0.05)
-        if measured is None or conf < 0.12:
+        if measured is None or conf < _MIN_CONFIDENCE:
             if fallback is None:
                 return
             measured, sigma = fallback, 25.0
