@@ -73,12 +73,12 @@ class ObjectDetector:
         """Turn the mask into one detection per object, separating those that touch."""
         detections: list[Detection] = []
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        gradient = _edge_strength(bird) if contours else None
+        edges = _seam_edges(bird) if contours else ()
         for contour in contours:
             x, y, w, h = cv2.boundingRect(contour)
             blob = np.zeros((h, w), np.uint8)
             cv2.drawContours(blob, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
-            pieces = self._split(blob, gradient[y : y + h, x : x + w])
+            pieces = self._split(blob, [e[y : y + h, x : x + w] for e in edges])
             for piece in pieces:
                 found = self._describe(piece, (x, y), mask.shape, touching=len(pieces) > 1)
                 if found is not None:
@@ -127,11 +127,15 @@ class ObjectDetector:
 
     # -- separating touching objects --------------------------------------------
 
-    def _split(self, blob: np.ndarray, gradient: np.ndarray) -> list[np.ndarray]:
-        parts = self._cut_notch(blob) or self._cut_seam(blob, gradient)
+    def _split(self, blob: np.ndarray, edges: list[np.ndarray]) -> list[np.ndarray]:
+        end_to_end, side_by_side = edges
+        parts = self._cut_notch(blob) or self._cut_seam(blob, end_to_end)
+        if not parts:
+            turned = self._cut_seam(np.ascontiguousarray(blob.T), np.ascontiguousarray(side_by_side.T))
+            parts = [np.ascontiguousarray(p.T) for p in turned or []]
         if not parts:
             return [blob]
-        return [piece for part in parts for piece in self._split(part, gradient)]
+        return [piece for part in parts for piece in self._split(part, edges)]
 
     def _cut_notch(self, blob: np.ndarray) -> list[np.ndarray] | None:
         """A single box or can always casts a convex outline, so a notch means two objects."""
@@ -165,7 +169,7 @@ class ObjectDetector:
         return self._sever(blob, start, pts[end])
 
     def _cut_seam(self, blob: np.ndarray, gradient: np.ndarray) -> list[np.ndarray] | None:
-        """Flush neighbours leave a seam: an edge running unbroken across the blob.
+        """Flush neighbours leave a seam: an edge running unbroken from top to bottom of the blob.
 
         The strongest near-vertical path is found by dynamic programming, as in
         seam carving, so it may lean with perspective.
@@ -243,8 +247,14 @@ def _disc(size: int) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
 
-def _edge_strength(bird: np.ndarray) -> np.ndarray:
-    """Edges that run across the belt, 0..1, independent of brightness."""
+def _seam_edges(bird: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Where one object might end and the next begin, 0..1, along and across the belt.
+
+    Across the belt only a change of hue counts: every box already shows a
+    brightness edge there, between its top and its near side.
+    """
     log = cv2.LUT(bird, _LOG)
-    gx = np.abs(cv2.Scharr(log, cv2.CV_32F, 1, 0)).max(axis=2) / 32
-    return np.clip(gx / 0.18, 0, 1)
+    along = np.abs(cv2.Scharr(log, cv2.CV_32F, 1, 0)).max(axis=2)
+    hue = cv2.transform(log, _OPPONENT[1:])
+    across = np.abs(cv2.Scharr(hue, cv2.CV_32F, 0, 1)).max(axis=2)
+    return np.clip(along / 5.8, 0, 1), np.clip(across / 5.8, 0, 1)
