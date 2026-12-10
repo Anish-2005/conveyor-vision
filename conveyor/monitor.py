@@ -23,7 +23,7 @@ class LineMonitor:
         self._stopped = False
         self._steady: float | None = None
         self._light: float | None = None
-        self._light_quiet_until = 0.0
+        self._light_changed_at: float | None = None
         self._jammed: set[int] = set()
 
     def update(
@@ -84,13 +84,18 @@ class LineMonitor:
         return BeltState.RUNNING
 
     def _watch_light(self, t: float, level: float, events: list[Event]) -> None:
+        """Report a change of light once it has lasted; a flicker is not worth an entry."""
         if self._light is None or t < _SETTLE_S:
             self._light = level
         change = level / max(self._light, 1e-3) - 1
-        if abs(change) > 0.2 and t > self._light_quiet_until:
+        if abs(change) < 0.2:
+            self._light_changed_at = None
+        elif self._light_changed_at is None:
+            self._light_changed_at = t
+        elif t - self._light_changed_at > 0.7:
             word = "brighter" if change > 0 else "darker"
             events.append(Event(t, EventKind.LIGHT_CHANGE, f"Light {abs(change):.0%} {word}", value=100 * level))
-            self._light, self._light_quiet_until = level, t + 1.5
+            self._light, self._light_changed_at = level, None
 
     def _watch_jams(self, t: float, tracks: list[Track], events: list[Event]) -> None:
         jammed = {tr.id for tr in tracks if tr.motion is ObjectMotion.JAMMED}

@@ -11,14 +11,16 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from scipy.ndimage import median_filter
 
 from .separate import Separator
 
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
-_BRIGHTER, _DARKER, _HUE = 0.17, 0.34, 0.055  # smallest log-contrast that marks an object
+_BRIGHTER, _DARKER, _HUE = 0.17, 0.32, 0.040  # smallest log-contrast that marks an object
 _GRAIN_MM = 4.0  # belt grain finer than this is averaged away before looking for objects
-_CONTACT_MM = 18.0
+_SPECK_MM, _GAP_MM, _SLIT_MM = 15.0, 12.0, 24.0  # dirt to drop, and gaps to bridge, in the mask
 _LOW_RES = 4
+_GAMMA = 2.2  # cameras compress brightness; this undoes it
 # Splits a log-colour difference into brightness (first row) and hue (the other two).
 _OPPONENT = np.array([[1 / 3, 1 / 3, 1 / 3], [2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
 
@@ -28,8 +30,8 @@ class Detection:
     """One object's outline in bird's-eye pixels, with its extent in millimetres."""
 
     contour: np.ndarray  # (N, 2) int
-    x_mm: float  # ground-contact point: the only part of the silhouette free of parallax
-    y_mm: float
+    x_mm: float  # middle, along travel
+    y_mm: float  # edge nearest the camera, where the object meets the belt
     x_min_mm: float
     x_max_mm: float
     y_min_mm: float
@@ -49,15 +51,14 @@ class ObjectDetector:
         self._contrast = contrast
         self._belt: np.ndarray | None = None  # log appearance of bare belt, per pixel
         self._mask = np.zeros((size[1], size[0]), np.uint8)
+        self._parked = np.zeros((size[1], size[0]), np.float32)  # s a pixel has looked unlike belt
         self._start_level: float | None = None
 
     def segment(self, bird: np.ndarray, dt: float, moving: bool, riding: np.ndarray) -> np.ndarray:
         """Return the object mask. ``riding`` marks known objects, which never become background."""
         log = cv2.LUT(cv2.GaussianBlur(bird, (5, 5), 0), _LOG)
         if self._belt is None:
-            # A row of belt looks the same all along the line, so its median is a fair first guess.
-            rows = np.median(log, axis=1, keepdims=True).astype(np.float32)
-            self._belt = np.repeat(rows, log.shape[1], axis=1)
+            self._belt = _first_guess(log)
 
         diff = log - self._belt
         bare = cv2.dilate(self._mask, np.ones((17, 17), np.uint8)) == 0
@@ -80,7 +81,7 @@ class ObjectDetector:
             x, y, w, h = cv2.boundingRect(contour)
             blob = np.zeros((h, w), np.uint8)
             cv2.drawContours(blob, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
-            pieces = self._separator.split(blob, bird[y : y + h, x : x + w], x)
+            pieces = self._separator.split(blob, bird[y : y + h, x : x + w], (x, y))
             for piece in pieces:
                 found = self._describe(piece, (x, y), mask.shape, touching=len(pieces) > 1)
                 if found is not None:
@@ -113,7 +114,7 @@ class ObjectDetector:
         level = float(np.exp(np.median(log[::4, ::4][sample])) - 8)
         if self._start_level is None:
             self._start_level = max(level, 1.0)
-        self.light_level = level / self._start_level
+        self.light_level = (level / self._start_level) ** _GAMMA
         return np.median(diff[::4, ::4][sample], axis=0).astype(np.float32)
 
     def _local_light(self, diff: np.ndarray, bare: np.ndarray) -> np.ndarray:
@@ -129,8 +130,12 @@ class ObjectDetector:
 
     def _clean(self, mask: np.ndarray, core: np.ndarray) -> np.ndarray:
         """Tidy the mask, and drop any patch that is nowhere clearly different from the belt."""
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _disc(max(3, int(self.min_px * 0.5) | 1)))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disc(max(5, int(self.min_px * 0.4) | 1)))
+        speck = _disc(_odd(_SPECK_MM * self.ppm))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, speck)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disc(_odd(_GAP_MM * self.ppm)))
+        # A side face the colour of the belt leaves a slit between an object's top and its base.
+        slit = np.ones((_odd(_SLIT_MM * self.ppm), 1), np.uint8)
+        mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_CLOSE, slit), cv2.MORPH_OPEN, speck)
         out = np.zeros_like(mask)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         for c in contours:
@@ -150,7 +155,9 @@ class ObjectDetector:
         cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (riding == 0))
         if moving:
             # A patch that stays put while the belt runs under it is light, not an object.
-            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 1.0), near & (riding == 0))
+            self._parked = np.where((near > 0) & (riding == 0), self._parked + dt, 0)
+            stale = (self._parked > 1.2).astype(np.uint8)
+            cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale)
         self._belt[riding > 0] += (1 - np.exp(-dt / 0.6)) * offset
 
     def _describe(
@@ -161,11 +168,10 @@ class ObjectDetector:
         x, y, w, h = cv2.boundingRect(contour)
         if min(cv2.minAreaRect(contour)[1]) < 0.9 * self.min_px:
             return None  # a scuff or a streak, too thin to be an object
-        # The lowest part of the outline is where the near face meets the belt.
-        bottom = y + h - origin[1]
-        strip = piece[max(0, bottom - max(4, round(_CONTACT_MM * self.ppm))) : bottom] > 0
-        middle = (strip.argmax(axis=1) + strip.shape[1] - 1 - strip[:, ::-1].argmax(axis=1)) / 2
-        u = origin[0] + 0.5 + float(np.median(middle[strip.any(axis=1)]))
+        # Middle of the object, row by row; the median shrugs off a ragged edge or a patch of shadow.
+        inside = piece[y - origin[1] : y - origin[1] + h] > 0
+        middle = (inside.argmax(axis=1) + inside.shape[1] - 1 - inside[:, ::-1].argmax(axis=1)) / 2
+        u = origin[0] + 0.5 + float(np.median(middle[inside.any(axis=1)]))
         height = shape[0]
         return Detection(
             contour=contour,
@@ -178,6 +184,24 @@ class ObjectDetector:
             clipped=x <= 1 or x + w >= shape[1] - 1,
             touching=touching,
         )
+
+
+def _first_guess(log: np.ndarray) -> np.ndarray:
+    """Bare belt, guessed from a single picture that may already have objects on it.
+
+    A row of belt looks much the same all along the line, so its median will do. A row so crowded that the median
+    is an object stands out from its neighbours, and borrows their value.
+    """
+    rows = np.median(log, axis=1)
+    broad = median_filter(rows, size=(int(0.6 * len(rows)) | 1, 1), mode="nearest")
+    light, *hue = (_OPPONENT @ (rows - broad).T)
+    crowded = (np.abs(light) > 0.15) | (np.hypot(*hue) > 0.03)
+    rows[crowded] = broad[crowded]
+    return np.repeat(rows[:, None].astype(np.float32), log.shape[1], axis=1)
+
+
+def _odd(size: float) -> int:
+    return max(3, int(size) | 1)
 
 
 def _disc(size: int) -> np.ndarray:

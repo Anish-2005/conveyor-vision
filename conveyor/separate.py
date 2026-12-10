@@ -16,10 +16,14 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-_TALLEST_MM = 110.0  # how far up a visible side face may reach
-_SEAM_STEP = 3  # rows per step when tracing a seam; lets it lean by about 30 degrees
-_SEAM_MEAN = 0.60  # edge strength a seam must average over its length
-_SEAM_COVER = 0.72  # share of the blob's height it must span; it fades on the shaded near face
+from .geometry import BeltGeometry
+
+_NOTCH_MM = 8.5  # a dent this deep is no accident of the outline
+_TALLEST_MM = 90.0  # how far up a visible side face may reach
+_SEAM_LEANS = np.arange(-0.6, 0.61, 0.06)  # perspective tilts a seam by up to 30 degrees
+_SEAM_MEAN = 0.55  # edge strength a seam must average over its length
+_SEAM_TOP = 0.6  # share of the blob to judge it on: the rest is the shaded near face, where seams fade
+_SEAM_COVER = 0.75  # share of that it must span without a break
 _SEAM_HUE = 0.16  # colour difference between side-by-side neighbours
 
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
@@ -27,42 +31,46 @@ _HUE = np.array([[2**-0.5, 0, -(2**-0.5)], [6**-0.5, -2 * 6**-0.5, 6**-0.5]])
 
 
 class Separator:
-    def __init__(self, ppm: float, min_object_mm: float, camera_x_mm: float, camera_height_mm: float):
-        self._min_px = min_object_mm * ppm
-        self._camera_px = camera_x_mm * ppm
-        self._lean = _TALLEST_MM / max(camera_height_mm - _TALLEST_MM, _TALLEST_MM)
+    def __init__(self, geometry: BeltGeometry, min_object_mm: float):
+        x, y, height = geometry.camera
+        self._min_px = min_object_mm * geometry.ppm
+        self._notch_px = _NOTCH_MM * geometry.ppm
+        self._camera_px = np.array([x, geometry.width_mm - y]) * geometry.ppm  # column, row in the top-down view
+        self._lean = _TALLEST_MM / max(height - _TALLEST_MM, _TALLEST_MM)
 
-    def split(self, blob: np.ndarray, picture: np.ndarray, left_px: int) -> list[np.ndarray]:
-        """Masks of the individual objects in ``blob``. ``left_px`` is its first column in the top-down view."""
+    def split(self, blob: np.ndarray, picture: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray]:
+        """Masks of the individual objects in ``blob``. ``corner`` is its top left in the top-down view."""
         log = cv2.LUT(picture, _LOG)
         hue = cv2.transform(log, _HUE)
         # Averaging along the seam before taking the size keeps grain from looking like an edge.
         ends = np.abs(cv2.blur(cv2.Scharr(log, cv2.CV_32F, 1, 0), (1, 5))).max(axis=2) / 1.2
         sides = np.abs(cv2.blur(cv2.Scharr(hue, cv2.CV_32F, 0, 1), (5, 1))).max(axis=2) / 2.5
-        return self._split(blob, np.minimum(ends, 1), np.minimum(sides, 1), hue, left_px)
+        return self._split(blob, np.minimum(ends, 1), np.minimum(sides, 1), hue, corner)
 
     def _split(
-        self, blob: np.ndarray, ends: np.ndarray, sides: np.ndarray, hue: np.ndarray, left_px: int
+        self, blob: np.ndarray, ends: np.ndarray, sides: np.ndarray, hue: np.ndarray, corner: tuple[int, int]
     ) -> list[np.ndarray]:
         parts = (
-            self._at_notch(blob)
-            or self._at_seam(blob, ends, self._side_faces(blob, left_px))
-            or self._at_colour_change(blob, sides, hue)
+            self._at_notch(blob, corner)
+            or self._at_seam(blob, ends, corner)
+            or self._at_colour_change(blob, sides, hue, corner)
         )
         if not parts:
             return [blob]
-        return [piece for part in parts for piece in self._split(part, ends, sides, hue, left_px)]
+        return [piece for part in parts for piece in self._split(part, ends, sides, hue, corner)]
 
-    def _side_faces(self, blob: np.ndarray, left_px: int) -> tuple[float, float]:
-        """Widest side face the camera could be seeing at the upstream and downstream end.
+    def _side_faces(self, blob: np.ndarray, corner: tuple[int, int]) -> tuple[float, float, float]:
+        """Widest side face the camera could be seeing upstream, downstream and on the near side.
 
-        The edge between a box's top and its side looks just like a seam, so no seam is accepted there.
+        The edge between an object's top and its side looks just like a seam, so no seam is accepted there.
         """
-        x, _, w, _ = cv2.boundingRect(blob)
-        start, stop = left_px + x, left_px + x + w
-        return max(0.0, start - self._camera_px) * self._lean, max(0.0, self._camera_px - stop) * self._lean
+        x, y, w, h = cv2.boundingRect(blob)
+        column, row = self._camera_px - corner
+        gaps = (x - column, column - (x + w), row - (y + h))
+        upstream, downstream, near = (max(0.0, float(g)) * self._lean for g in gaps)
+        return upstream, downstream, near
 
-    def _at_notch(self, blob: np.ndarray) -> list[np.ndarray] | None:
+    def _at_notch(self, blob: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray] | None:
         contours, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         contour = max(contours, key=cv2.contourArea)
         if len(contour) < 20:
@@ -73,7 +81,7 @@ class Separator:
             return None
         index, depth = defects[:, 0, 2], defects[:, 0, 3] / 256
         deepest = int(np.argmax(depth))
-        if depth[deepest] < 0.28 * self._min_px:
+        if depth[deepest] < self._notch_px:
             return None
 
         pts = contour[:, 0]
@@ -96,57 +104,67 @@ class Separator:
         cv2.line(cut, tuple(map(int, start)), tuple(map(int, pts[end])), 0, 2)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(cut, connectivity=4)
         big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 0.4 * self._min_px**2]
-        return self._plausible([(labels == i).astype(np.uint8) for i in big])
+        return self._plausible([(labels == i).astype(np.uint8) for i in big], corner)
 
-    def _at_seam(
-        self, blob: np.ndarray, edges: np.ndarray, side_faces: tuple[float, float] = (0.0, 0.0)
-    ) -> list[np.ndarray] | None:
-        """Trace the strongest top-to-bottom edge path by dynamic programming, as in seam carving."""
+    def _at_seam(self, blob: np.ndarray, edges: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray] | None:
+        upstream, downstream, _ = self._side_faces(blob, corner)
+        return self._plausible(self._trace(blob, edges, upstream, downstream), corner)
+
+    def _trace(self, blob: np.ndarray, edges: np.ndarray, skip_left: float, skip_right: float) -> list[np.ndarray]:
+        """Cut along the strongest straight edge that runs down through the top face."""
         x, y, w, h = cv2.boundingRect(blob)
-        first = int(1.4 * self._min_px + side_faces[0])
-        last = w - int(1.4 * self._min_px + side_faces[1])
-        rows = h // _SEAM_STEP
-        if last - first < 4 or rows < 4:
-            return None
+        first, last = int(1.2 * self._min_px + skip_left), w - int(1.2 * self._min_px + skip_right)
+        rows = int(_SEAM_TOP * h)
+        if last - first < 4 or rows < 12:
+            return []
         inner = blob[y : y + h, x : x + w]
-        solid = cv2.resize(inner.astype(np.float32), (w, rows), interpolation=cv2.INTER_AREA) > 0.5
-        strength = cv2.resize(edges[y : y + h, x : x + w] * inner, (w, rows), interpolation=cv2.INTER_AREA)
-        strength = np.where(solid, strength, 0.5).astype(np.float32)
-        if strength[:, first:last].max(axis=1).mean() < _SEAM_MEAN:
-            return None  # not even the best column of every row adds up to a seam
+        # Where the neighbours differ in height, the seam runs on along the outline of the taller one.
+        strength = edges[y : y + h, x : x + w] * cv2.dilate(inner, np.ones((5, 5), np.uint8))
+        # On a dark or grainy object edges are everywhere, so a seam has to stand out from those.
+        strength = np.minimum(strength / max(1.0, 3 * float(np.median(strength[inner > 0]))), 1)
 
-        reach = 2
-        total, step = strength.copy(), np.zeros((rows, w), np.int8)
-        for r in range(1, rows):
-            padded = np.pad(total[r - 1], reach, constant_values=-1e3)
-            options = np.stack([padded[k : k + w] for k in range(2 * reach + 1)])
-            step[r] = options.argmax(axis=0) - reach
-            total[r] += options.max(axis=0)
-        path = np.empty(rows, int)
-        path[-1] = first + int(np.argmax(total[-1, first:last]))
-        for r in range(rows - 1, 0, -1):
-            path[r - 1] = path[r] + step[r, path[r]]
-        if path.min() < first or path.max() >= last:
-            return None
+        if strength[:rows, first:last].max(axis=1).mean() < _SEAM_MEAN:
+            return []  # not even the best column of every row adds up to a seam
 
-        inside = solid[np.arange(rows), path]
-        along = strength[np.arange(rows), path][inside]
-        if inside.mean() < 0.6 or along.mean() < _SEAM_MEAN or (along > 0.35).mean() < _SEAM_COVER:
-            return None
-        border = np.interp(np.arange(h), np.linspace(0, h - 1, rows), path) + x
+        r = np.arange(0, rows, 2)[:, None]
+        columns = np.arange(first, last)[None]
+        best, best_lean, best_column = 0.0, 0.0, 0
+        for lean in _SEAM_LEANS:
+            at = np.clip(np.rint(columns + lean * r).astype(int), 0, w - 1)
+            score = strength[r, at].mean(axis=0)
+            i = int(score.argmax())
+            if score[i] > best:
+                best, best_lean, best_column = float(score[i]), lean, first + i
+        along = strength[r, np.clip(np.rint(best_column + best_lean * r).astype(int), 0, w - 1)]
+        if best < _SEAM_MEAN or (along > 0.35).mean() < _SEAM_COVER:
+            return []
+        border = x + best_column + best_lean * np.arange(h)
         left = blob.copy()
         left[y : y + h] *= np.arange(blob.shape[1])[None] < border[:, None]
-        return self._plausible([left, blob - left])
+        return [left, blob - left]
 
-    def _at_colour_change(self, blob: np.ndarray, edges: np.ndarray, hue: np.ndarray) -> list[np.ndarray] | None:
-        turned = self._at_seam(np.ascontiguousarray(blob.T), np.ascontiguousarray(edges.T))
-        if not turned:
+    def _at_colour_change(
+        self, blob: np.ndarray, edges: np.ndarray, hue: np.ndarray, corner: tuple[int, int]
+    ) -> list[np.ndarray] | None:
+        near = self._side_faces(blob, corner)[2]
+        turned = self._trace(np.ascontiguousarray(blob.T), np.ascontiguousarray(edges.T), 0, near)
+        parts = self._plausible([np.ascontiguousarray(p.T) for p in turned], corner)
+        if parts is None:
             return None
-        parts = [np.ascontiguousarray(p.T) for p in turned]
         # A crate's walls draw lines as well, but both sides of them are the same colour.
         a, b = (np.median(hue[p > 0], axis=0) for p in parts)
         return parts if np.hypot(*(a - b)) > _SEAM_HUE else None
 
-    def _plausible(self, parts: list[np.ndarray]) -> list[np.ndarray] | None:
-        sizes = [cv2.boundingRect(p)[2:] for p in parts]
-        return parts if len(parts) > 1 and all(min(s) >= self._min_px for s in sizes) else None
+    def _plausible(self, parts: list[np.ndarray], corner: tuple[int, int]) -> list[np.ndarray] | None:
+        if len(parts) < 2:
+            return None
+        boxes = [cv2.boundingRect(p) for p in parts]
+        if any(min(w, h) < self._min_px for _, _, w, h in boxes):
+            return None
+        near_to_far = sorted(zip(boxes, parts), key=lambda bp: -(bp[0][1] + bp[0][3]))
+        (x, _, w, h), part = near_to_far[0]
+        for (x2, _, w2, _), _ in near_to_far[1:]:
+            overlap = min(x + w, x2 + w2) - max(x, x2)
+            if overlap > 0.6 * min(w, w2) and h < self._side_faces(part, corner)[2] + 0.7 * self._min_px:
+                return None  # not one behind the other: the "near" one is just the front of a single object
+        return parts

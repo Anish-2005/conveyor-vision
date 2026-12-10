@@ -29,7 +29,7 @@ class Pipeline:
         self.geometry = BeltGeometry(cfg.calibration, (frame.shape[1], frame.shape[0]), cfg.px_per_mm)
         size, ppm = self.geometry.size, self.geometry.ppm
         self._belt = BeltSpeedEstimator(ppm, size, cfg.max_speed_mm_s)
-        separator = Separator(ppm, cfg.min_object_mm, self.geometry.camera_x_mm, self.geometry.camera_height_mm)
+        separator = Separator(self.geometry, cfg.min_object_mm)
         self._detector = ObjectDetector(size, ppm, cfg.min_object_mm, cfg.object_contrast, separator)
         self._tracker = Tracker(self.geometry.length_mm, cfg.line_mm, cfg.stop_speed_mm_s)
         self._scan = LineScan(self.geometry.width_mm, cfg.line_mm, ppm)
@@ -118,7 +118,7 @@ class Pipeline:
         mask = np.zeros_like(self._mask)
         riding = [self._outline(tr) for tr in self._tracker.tracks if tr.confirmed or tr.x - tr.born_x > 15]
         cv2.drawContours(mask, riding, -1, 1, cv2.FILLED)
-        return cv2.dilate(mask, np.ones((9, 9), np.uint8))
+        return cv2.dilate(mask, np.ones((31, 31), np.uint8))  # wide enough to take in their shadows
 
     def _export(self, tr: Track, t: float) -> ObjectState:
         d = tr.det
