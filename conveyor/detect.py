@@ -16,7 +16,7 @@ from scipy.ndimage import median_filter
 from .separate import Separator
 
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
-_BRIGHTER, _DARKER, _HUE = 0.17, 0.32, 0.040  # smallest log-contrast that marks an object
+_BRIGHTER, _DARKER, _HUE = 0.18, 0.32, 0.052  # smallest log-contrast that marks an object
 _GRAIN_MM = 4.0  # belt grain finer than this is averaged away before looking for objects
 _SPECK_MM, _GAP_MM, _SLIT_MM = 15.0, 12.0, 24.0  # dirt to drop, and gaps to bridge, in the mask
 _LOW_RES = 4
@@ -30,8 +30,8 @@ class Detection:
     """One object's outline in bird's-eye pixels, with its extent in millimetres."""
 
     contour: np.ndarray  # (N, 2) int
-    x_mm: float  # middle, along travel
-    y_mm: float  # edge nearest the camera, where the object meets the belt
+    x_mm: float  # middle of the outline
+    y_mm: float
     x_min_mm: float
     x_max_mm: float
     y_min_mm: float
@@ -68,7 +68,7 @@ class ObjectDetector:
 
         difference = self._difference(diff, bare)
         self._mask = self._clean(
-            (difference > self._contrast).astype(np.uint8), core=difference > 1.5 * self._contrast
+            (difference > self._contrast).astype(np.uint8), core=difference > 1.6 * self._contrast
         )
         self._learn(log, offset, dt, moving, riding)
         return self._mask
@@ -145,7 +145,7 @@ class ObjectDetector:
             x, y, w, h = cv2.boundingRect(c)
             patch = np.zeros((h, w), np.uint8)
             cv2.drawContours(patch, [c], -1, 1, cv2.FILLED, offset=(-x, -y))
-            if np.count_nonzero(core[y : y + h, x : x + w] & (patch > 0)) > 0.25 * area:
+            if np.count_nonzero(core[y : y + h, x : x + w] & (patch > 0)) > 0.3 * area:
                 out[y : y + h, x : x + w] |= patch
         return out
 
@@ -155,7 +155,8 @@ class ObjectDetector:
         cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / calm), (1 - near) & (riding == 0))
         if moving:
             # A patch that stays put while the belt runs under it is light, not an object.
-            self._parked = np.where((near > 0) & (riding == 0), self._parked + dt, 0)
+            self._parked += np.float32(dt)
+            self._parked[(near == 0) | (riding > 0)] = 0
             stale = (self._parked > 1.2).astype(np.uint8)
             cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale)
         self._belt[riding > 0] += (1 - np.exp(-dt / 0.6)) * offset
@@ -168,15 +169,13 @@ class ObjectDetector:
         x, y, w, h = cv2.boundingRect(contour)
         if min(cv2.minAreaRect(contour)[1]) < 0.9 * self.min_px:
             return None  # a scuff or a streak, too thin to be an object
-        # Middle of the object, row by row; the median shrugs off a ragged edge or a patch of shadow.
-        inside = piece[y - origin[1] : y - origin[1] + h] > 0
-        middle = (inside.argmax(axis=1) + inside.shape[1] - 1 - inside[:, ::-1].argmax(axis=1)) / 2
-        u = origin[0] + 0.5 + float(np.median(middle[inside.any(axis=1)]))
+        left, top = x - origin[0], y - origin[1]
+        inside = piece[top : top + h, left : left + w] > 0
         height = shape[0]
         return Detection(
             contour=contour,
-            x_mm=u / self.ppm,
-            y_mm=(height - (y + h)) / self.ppm,
+            x_mm=(x + _middle(inside)) / self.ppm,
+            y_mm=(height - (y + _middle(inside.T))) / self.ppm,
             x_min_mm=x / self.ppm,
             x_max_mm=(x + w) / self.ppm,
             y_min_mm=(height - (y + h)) / self.ppm,
@@ -198,6 +197,12 @@ def _first_guess(log: np.ndarray) -> np.ndarray:
     crowded = (np.abs(light) > 0.15) | (np.hypot(*hue) > 0.03)
     rows[crowded] = broad[crowded]
     return np.repeat(rows[:, None].astype(np.float32), log.shape[1], axis=1)
+
+
+def _middle(inside: np.ndarray) -> float:
+    """Middle of a shape from left to right. A median over its rows shrugs off ragged edges and patches of shadow."""
+    middles = (inside.argmax(axis=1) + inside.shape[1] - inside[:, ::-1].argmax(axis=1)) / 2
+    return float(np.median(middles[inside.any(axis=1)]))
 
 
 def _odd(size: float) -> int:

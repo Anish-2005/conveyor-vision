@@ -20,7 +20,7 @@ from .geometry import BeltGeometry
 
 _NOTCH_MM = 8.5  # a dent this deep is no accident of the outline
 _TALLEST_MM = 90.0  # how far up a visible side face may reach
-_SEAM_LEANS = np.arange(-0.6, 0.61, 0.06)  # perspective tilts a seam by up to 30 degrees
+_SEAM_LEANS = np.arange(-0.3, 0.31, 0.05)  # objects lie at most 17 degrees askew
 _SEAM_MEAN = 0.55  # edge strength a seam must average over its length
 _SEAM_TOP = 0.6  # share of the blob to judge it on: the rest is the shaded near face, where seams fade
 _SEAM_COVER = 0.75  # share of that it must span without a break
@@ -120,18 +120,18 @@ class Separator:
         inner = blob[y : y + h, x : x + w]
         # Where the neighbours differ in height, the seam runs on along the outline of the taller one.
         strength = edges[y : y + h, x : x + w] * cv2.dilate(inner, np.ones((5, 5), np.uint8))
-        # On a dark or grainy object edges are everywhere, so a seam has to stand out from those.
-        strength = np.minimum(strength / max(1.0, 3 * float(np.median(strength[inner > 0]))), 1)
-
         if strength[:rows, first:last].max(axis=1).mean() < _SEAM_MEAN:
             return []  # not even the best column of every row adds up to a seam
+        # On a dark or grainy object edges are everywhere, so a seam has to stand out from those.
+        strength = np.minimum(strength / max(1.0, 3 * float(np.median(strength[inner > 0]))), 1)
 
         r = np.arange(0, rows, 2)[:, None]
         columns = np.arange(first, last)[None]
         best, best_lean, best_column = 0.0, 0.0, 0
         for lean in _SEAM_LEANS:
-            at = np.clip(np.rint(columns + lean * r).astype(int), 0, w - 1)
-            score = strength[r, at].mean(axis=0)
+            at = np.rint(columns + lean * r).astype(int)
+            score = strength[r, np.clip(at, 0, w - 1)].mean(axis=0)
+            score[(at[-1] < first) | (at[-1] >= last)] = 0  # it must not wander off through a corner
             i = int(score.argmax())
             if score[i] > best:
                 best, best_lean, best_column = float(score[i]), lean, first + i

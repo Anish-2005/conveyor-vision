@@ -108,8 +108,10 @@ class Runner:
         # Imported here so the dashboard can be loaded without the vision stack.
         from .overlay import draw_overlay
         from .pipeline import Pipeline
+        from .realtime import keep_pace
         from .sources import open_source
 
+        keep_pace()
         try:
             pipeline = Pipeline(self.cfg)
             self._source = source = open_source(self.source_spec, realtime=True, loop=self.loop)

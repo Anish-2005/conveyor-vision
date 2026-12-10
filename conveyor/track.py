@@ -16,14 +16,16 @@ from scipy.optimize import linear_sum_assignment
 from .detect import Detection
 from .types import ObjectMotion
 
-_GATE_MM = 55.0
+_GATE_MM, _GATE_Y_MM = 55.0, 40.0
 _SPEED_WINDOW_S = 0.6
 _CONFIRM_HITS = 8
-_MIN_EVIDENCE = 0.5  # share of its life an object must have been seen as separate
+_MIN_EVIDENCE = 0.3  # how clearly an object must lately have been seen on its own to be counted
+_EVIDENCE_MM = 250.0  # "lately", in belt travel, so that a stopped belt forgets nothing
 _CONFIRM_TRAVEL_MM = 40.0  # carried this far by the belt before it is believed
 _SUDDEN_TRAVEL_MM = 200.0  # the same, for something that appears in mid-belt instead of riding in
 _COAST_S = 2.0
 _TALL = 1.12  # the most a tall object's height can exaggerate its speed
+_ODD_SIZE = 0.3  # an object does not change size by more than this from one moment to the next
 _HELD = (ObjectMotion.JAMMED, ObjectMotion.SLIPPING)
 
 
@@ -37,19 +39,16 @@ class Track:
     last_seen: float
     id: int = 0  # given once the object is confirmed
     hits: int = 1
-    frames: int = 1
+    evidence: float = 0.5  # 1 = always seen on its own, 0 = never
     counted: bool = False
     visible: bool = True
     merged: bool = False  # currently indistinguishable from a neighbour it touches
+    size: np.ndarray | None = None  # usual length and width of the outline, mm
     speed: float | None = None
     motion: ObjectMotion = ObjectMotion.MEASURING
     trail: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=40))  # (t, x, belt travel)
     _lag_since: float | None = None
     _ride: list[tuple[float, float]] = field(default_factory=list)  # (belt travel, x) while riding
-
-    @property
-    def evidence(self) -> float:
-        return self.hits / self.frames
 
     def exaggeration(self) -> float:
         """How much faster than it really is this object looks, because its top is nearer the camera than the belt.
@@ -79,12 +78,14 @@ class Tracker:
     ) -> list[Track]:
         """Advance one frame; return the objects that crossed the counting line in it."""
         for tr in self.tracks:
-            tr.frames += 1
-            tr.x += tr.speed * dt if tr.motion in _HELD and tr.speed is not None else belt_speed * dt
+            left_behind = tr.speed is not None and (tr.motion in _HELD or tr._lag_since is not None)
+            tr.x += (tr.speed if left_behind else belt_speed) * dt
         self._associate(detections, t, travel)
 
         crossed = []
         for tr in self.tracks:
+            alone = tr.last_seen == t and not tr.merged
+            tr.evidence += (alone - tr.evidence) * min(1.0, abs(belt_speed) * dt / _EVIDENCE_MM)
             self._measure(tr, t, belt_speed)
             tr.motion = self._classify(tr, t, belt_speed)
             if tr.motion is ObjectMotion.RIDING and tr.last_seen == t and not (tr.merged or tr.det.clipped):
@@ -109,10 +110,10 @@ class Tracker:
             dx = np.minimum(np.abs(predicted - dx0), np.abs(held - dx0) + 5)
             dy = np.abs(np.array([tr.y for tr in self.tracks])[:, None] - dy0)
             known = np.array([tr.confirmed for tr in self.tracks])[:, None]
-            cost = np.where((dx > _GATE_MM) | (dy > _GATE_MM), 1e4, dx + 0.6 * dy - 8 * known)
+            cost = np.where((dx > _GATE_MM) | (dy > _GATE_Y_MM), 1e4, dx + 0.6 * dy - 8 * known)
             for r, c in zip(*linear_sum_assignment(cost)):
                 if cost[r, c] < 1e4:
-                    self._hit(self.tracks[r], detections[c], t, travel)
+                    self._match(self.tracks[r], detections[c], t, travel)
                     unmatched.discard(int(c))
         for tr in self.tracks:
             tr.visible = tr.last_seen == t
@@ -137,10 +138,19 @@ class Tracker:
         return single
 
     @staticmethod
-    def _hit(tr: Track, d: Detection, t: float, travel: float) -> None:
+    def _match(tr: Track, d: Detection, t: float, travel: float) -> None:
+        tr.last_seen = t
+        if not d.clipped:
+            size = np.array([d.x_max_mm - d.x_min_mm, d.y_max_mm - d.y_min_mm])
+            if tr.size is None:
+                tr.size = size
+            odd = np.abs(size / tr.size - 1).max() > _ODD_SIZE
+            tr.size = tr.size + (0.01 if odd else 0.05) * (size - tr.size)
+            if odd and tr.confirmed:  # part of it, or it and something else: no guide to where it is
+                tr.merged = True
+                return
         tr.det, tr.x, tr.y = d, d.x_mm, 0.7 * tr.y + 0.3 * d.y_mm
         tr.hits += 1
-        tr.last_seen = t
         if d.clipped:
             tr.trail.clear()  # a half-visible object has no reliable position
         tr.trail.append((t, d.x_mm, travel))
@@ -163,6 +173,8 @@ class Tracker:
 
         The second keeps a riding object's speed honest while the belt is speeding up or slowing down.
         """
+        if tr.merged:
+            return
         pts = [p for p in tr.trail if p[0] >= t - _SPEED_WINDOW_S]
         if tr.visible and len(pts) >= 5 and pts[-1][0] - pts[0][0] > 0.25:
             time, x, travel = np.array(pts).T
@@ -194,13 +206,13 @@ class Tracker:
         unseen = t - tr.last_seen
         if tr.x > self._length + 20 or (tr.x > self._length - 60 and unseen > 0.2):
             return False
-        if tr.frames > 25 and tr.evidence < 0.6 * _MIN_EVIDENCE:
+        if tr.evidence < 0.5 * _MIN_EVIDENCE:
             return False
         return unseen < (_COAST_S if tr.confirmed else 0.25)
 
 
 def _covers(d: Detection, tr: Track) -> bool:
-    return d.x_min_mm + 10 < tr.x < d.x_max_mm - 10 and d.y_min_mm - 15 < tr.y < d.y_max_mm - 15
+    return d.x_min_mm + 10 < tr.x < d.x_max_mm - 10 and d.y_min_mm < tr.y < d.y_max_mm
 
 
 def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, float]:
