@@ -64,9 +64,10 @@ class Separator:
     def __init__(self, geometry: BeltGeometry, min_object_mm: float):
         x, y, height = geometry.camera
         self._min_px = min_object_mm * geometry.ppm
-        self._notch_px = _NOTCH_MM * geometry.ppm
+        self._notch_px = _NOTCH_MM * geometry.unit * geometry.ppm
         self._camera_px = np.array([x, geometry.width_mm - y]) * geometry.ppm  # column, row in the top-down view
-        self._lean = _TALLEST_MM / max(height - _TALLEST_MM, _TALLEST_MM)
+        tallest = _TALLEST_MM * geometry.unit
+        self._lean = tallest / max(height - tallest, tallest)
 
     def split(self, blob: np.ndarray, picture: np.ndarray, corner: tuple[int, int]) -> list[np.ndarray]:
         """Masks of the individual objects in ``blob``. ``corner`` is its top left in the top-down view."""

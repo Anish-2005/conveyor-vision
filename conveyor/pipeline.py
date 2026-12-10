@@ -30,8 +30,8 @@ class Pipeline:
         size, ppm = self.geometry.size, self.geometry.ppm
         self._belt = BeltSpeedEstimator(ppm, size, cfg.max_speed_mm_s)
         separator = Separator(self.geometry, cfg.min_object_mm)
-        self._detector = ObjectDetector(size, ppm, cfg.min_object_mm, cfg.object_contrast, separator)
-        self._tracker = Tracker(self.geometry.length_mm, cfg.line_mm, cfg.stop_speed_mm_s)
+        self._detector = ObjectDetector(self.geometry, cfg.min_object_mm, cfg.object_contrast, separator)
+        self._tracker = Tracker(self.geometry.length_mm, self.geometry.unit, cfg.line_mm, cfg.stop_speed_mm_s)
         self._scan = LineScan(self.geometry.width_mm, cfg.line_mm, ppm)
         self._monitor = LineMonitor(cfg.stop_speed_mm_s)
         self._mask = np.zeros((size[1], size[0]), np.uint8)
@@ -50,7 +50,10 @@ class Pipeline:
 
         self._bird = bird = self.geometry.to_birdseye(frame)
         bare = cv2.dilate(self._mask, np.ones((15, 15), np.uint8)) == 0
-        belt = self._belt.update(cv2.cvtColor(bird, cv2.COLOR_BGR2GRAY), bare, t, self._object_consensus())
+        gray = cv2.cvtColor(bird, cv2.COLOR_BGR2GRAY)
+        belt = self._belt.update(gray, bare, t, self._tracker.speed(known=True), self._tracker.speed(known=False))
+        if belt.corrected:
+            self._tracker.forget_travel()
         speed = belt.speed_mm_s
         moving = abs(speed) >= self.cfg.stop_speed_mm_s
         self._travel += speed * dt
@@ -104,11 +107,6 @@ class Pipeline:
         cv2.line(out, (x, 0), (x, out.shape[0]), (255, 255, 255), 1)
         return out
 
-    def _object_consensus(self) -> float | None:
-        """What the objects say the belt is doing: used only when no bare belt can be read."""
-        speeds = [tr.speed for tr in self._tracker.tracks if tr.confirmed and tr.visible and tr.speed is not None]
-        return float(np.median(speeds)) if speeds else None
-
     def _outline(self, tr: Track) -> np.ndarray:
         """Last seen contour, carried along to where the object is now."""
         shift = round((tr.x - tr.det.x_mm) * self.geometry.ppm)
@@ -118,7 +116,7 @@ class Pipeline:
         """Where tracked objects are, for the detector: 1 if moving, 2 if jammed."""
         mask = np.zeros_like(self._mask)
         for tr in self._tracker.tracks:
-            if tr.confirmed or tr.x - tr.born_x > 15:
+            if tr.confirmed or tr.x - tr.born_x > 15 * self.geometry.unit:
                 value = 2 if tr.motion is ObjectMotion.JAMMED else 1
                 cv2.drawContours(mask, [self._outline(tr)], -1, value, cv2.FILLED)
         return cv2.dilate(mask, np.ones((31, 31), np.uint8))  # wide enough to take in their shadows

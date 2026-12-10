@@ -67,12 +67,27 @@ class Track:
 
 
 class Tracker:
-    def __init__(self, length_mm: float, line_mm: float, stop_speed_mm_s: float):
+    def __init__(self, length_mm: float, unit: float, line_mm: float, stop_speed_mm_s: float):
         self.tracks: list[Track] = []
         self._length = length_mm
+        self._unit = unit
         self._line = line_mm
         self._stop_speed = stop_speed_mm_s
         self._next_id = 1
+
+    def speed(self, known: bool) -> float | None:
+        """What the objects say the belt is doing: the confirmed ones, or anything seen moving steadily."""
+        speeds = [
+            tr.speed
+            for tr in self.tracks
+            if tr.visible and tr.speed is not None and (tr.confirmed if known else tr.hits > _CONFIRM_HITS)
+        ]
+        return float(np.median(speeds)) if speeds else None
+
+    def forget_travel(self) -> None:
+        """The belt's reading turned out wrong, so comparisons with it so far are void."""
+        for tr in self.tracks:
+            tr.trail.clear()
 
     def settled(self, step_mm: float) -> list[Place]:
         """Where each well-known object should be after the belt moves on, and how big it is."""
@@ -94,7 +109,7 @@ class Tracker:
         crossed = []
         for tr in self.tracks:
             alone = tr.last_seen == t and not tr.merged
-            tr.evidence += (alone - tr.evidence) * min(1.0, abs(belt_speed) * dt / _EVIDENCE_MM)
+            tr.evidence += (alone - tr.evidence) * min(1.0, abs(belt_speed) * dt / (_EVIDENCE_MM * self._unit))
             self._measure(tr, t, belt_speed)
             tr.motion = self._classify(tr, t, belt_speed)
             if tr.motion is ObjectMotion.RIDING and tr.last_seen == t and not (tr.merged or tr.det.clipped):
@@ -111,15 +126,16 @@ class Tracker:
         detections = self._set_aside_merged(detections, t)
         unmatched = set(range(len(detections)))
         if self.tracks and detections:
+            u = self._unit
             dx0 = np.array([d.x_mm for d in detections])
             dy0 = np.array([d.y_mm for d in detections])
             predicted = np.array([tr.x for tr in self.tracks])[:, None]
             # An object that has just snagged is where it was, not where the belt would have put it.
             held = np.array([tr.trail[-1][1] if tr.trail else tr.x for tr in self.tracks])[:, None]
-            dx = np.minimum(np.abs(predicted - dx0), np.abs(held - dx0) + 5)
+            dx = np.minimum(np.abs(predicted - dx0), np.abs(held - dx0) + 5 * u)
             dy = np.abs(np.array([tr.y for tr in self.tracks])[:, None] - dy0)
             known = np.array([tr.confirmed for tr in self.tracks])[:, None]
-            cost = np.where((dx > _GATE_MM) | (dy > _GATE_Y_MM), 1e4, dx + 0.6 * dy - 8 * known)
+            cost = np.where((dx > _GATE_MM * u) | (dy > _GATE_Y_MM * u), 1e4, dx + 0.6 * dy - 8 * u * known)
             for r, c in zip(*linear_sum_assignment(cost)):
                 if cost[r, c] < 1e4:
                     self._match(self.tracks[r], detections[c], t, travel)
@@ -138,7 +154,7 @@ class Tracker:
         for tr in self.tracks:
             tr.merged = False
         for d in detections:
-            inside = [tr for tr in self.tracks if tr.confirmed and _covers(d, tr)]
+            inside = [tr for tr in self.tracks if tr.confirmed and _covers(d, tr, 10 * self._unit)]
             if len(inside) < 2:
                 single.append(d)
                 continue
@@ -172,7 +188,7 @@ class Tracker:
         needed = _CONFIRM_TRAVEL_MM if rode_in else _SUDDEN_TRAVEL_MM
         (_, x0, travel0), (_, x1, travel1) = tr.trail[0], tr.trail[-1]
         in_step = 0.6 < (x1 - x0) / max(travel1 - travel0, 1.0) < 1.6
-        if tr.x - tr.born_x > needed and in_step:
+        if tr.x - tr.born_x > needed * self._unit and in_step:
             tr.id = self._next_id
             self._next_id += 1
 
@@ -213,15 +229,16 @@ class Tracker:
 
     def _alive(self, tr: Track, t: float) -> bool:
         unseen = t - tr.last_seen
-        if tr.x > self._length + 20 or (tr.x > self._length - 60 and unseen > 0.2):
+        beyond = (tr.x - self._length) / self._unit
+        if beyond > 20 or (beyond > -60 and unseen > 0.2):
             return False
         if tr.evidence < 0.5 * _MIN_EVIDENCE:
             return False
         return unseen < (_COAST_S if tr.confirmed else 0.25)
 
 
-def _covers(d: Detection, tr: Track) -> bool:
-    return d.x_min_mm + 10 < tr.x < d.x_max_mm - 10 and d.y_min_mm < tr.y < d.y_max_mm
+def _covers(d: Detection, tr: Track, margin: float) -> bool:
+    return d.x_min_mm + margin < tr.x < d.x_max_mm - margin and d.y_min_mm < tr.y < d.y_max_mm
 
 
 def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, float]:

@@ -6,6 +6,7 @@ import json
 import numpy as np
 import pytest
 
+from conveyor.belt import BeltSpeedEstimator
 from conveyor.overlay import draw_overlay
 from conveyor.pipeline import Pipeline
 from conveyor.types import BeltState, EventKind, ObjectMotion
@@ -122,3 +123,29 @@ def test_outputs_for_the_dashboard():
     assert pipeline.birdseye_image().ndim == 3
     pipeline.reset_count()
     assert pipeline.process(frame, t + 0.04).count == 0
+
+
+def test_a_table_top_works_like_a_factory():
+    """The same view, said to be ten times smaller, gives the same count and a tenth of the speed."""
+    small = config()
+    small.calibration.length_mm /= 10
+    small.calibration.width_mm /= 10
+    small.count_line_mm /= 10
+    small.min_object_mm /= 10
+    small.stop_speed_mm_s /= 10
+    small.px_per_mm *= 10
+    pipeline = Pipeline(small)
+    results = [pipeline.process(frame, t) for t, frame in render(lambda t: 350 * t, clock(6.6), UNEVEN)]
+    assert results[-1].count == len(UNEVEN)
+    assert settled_speed(results) == pytest.approx(35, rel=0.03)
+
+
+def test_objects_correct_a_belt_the_camera_cannot_read():
+    """A weave that aliases shows no true motion; nothing outruns the belt, so the objects settle it."""
+    rng = np.random.default_rng(1)
+    belt = BeltSpeedEstimator(ppm=0.6, size=(720, 240), max_speed_mm_s=1500)
+    bare = np.ones((240, 720), bool)
+    for i in range(40):
+        noise = rng.integers(40, 80, (240, 720)).astype(np.uint8)
+        estimate = belt.update(noise, bare, i / 25, movers=240.0)
+    assert estimate.speed_mm_s == pytest.approx(240, rel=0.1)

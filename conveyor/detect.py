@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from scipy.ndimage import median_filter
 
+from .geometry import BeltGeometry
 from .separate import Separator
 
 _LOG = np.log(np.arange(256, dtype=np.float32) + 8.0)
@@ -55,11 +56,14 @@ class Place(NamedTuple):
 
 class ObjectDetector:
     def __init__(
-        self, size: tuple[int, int], ppm: float, min_object_mm: float, contrast: float, separator: Separator
+        self, geometry: BeltGeometry, min_object_mm: float, contrast: float, separator: Separator
     ):
-        self.ppm = ppm
+        size = geometry.size
+        self.ppm = geometry.ppm
+        self._unit = geometry.unit
+        self._scale = geometry.ppm * geometry.unit  # pixels per millimetre of the reference view
         self._separator = separator
-        self.min_px = min_object_mm * ppm
+        self.min_px = min_object_mm * geometry.ppm
         self.light_level = 1.0
         self._contrast = contrast
         self._belt: np.ndarray | None = None  # log appearance of bare belt, per pixel
@@ -120,8 +124,8 @@ class ObjectDetector:
 
         A grubby or badly lit belt is noisier, so it takes more to stand out from it.
         """
-        grain = _odd(4 * _GRAIN_MM * self.ppm)
-        parts = cv2.GaussianBlur(cv2.transform(diff, _OPPONENT), (grain, grain), _GRAIN_MM * self.ppm)
+        grain = _odd(4 * _GRAIN_MM * self._scale)
+        parts = cv2.GaussianBlur(cv2.transform(diff, _OPPONENT), (grain, grain), _GRAIN_MM * self._scale)
         light, hue_a, hue_b = cv2.split(parts)
         hue = cv2.magnitude(hue_a, hue_b)
         sample = bare[::4, ::4]
@@ -148,7 +152,7 @@ class ObjectDetector:
     def _local_light(self, diff: np.ndarray, bare: np.ndarray) -> np.ndarray:
         """Broad, soft differences are light; interpolate them under the objects too."""
         small = (diff.shape[1] // _LOW_RES, diff.shape[0] // _LOW_RES)
-        sigma = 70 * self.ppm / _LOW_RES
+        sigma = 70 * self._scale / _LOW_RES
         value = cv2.resize(diff, small, interpolation=cv2.INTER_AREA)
         usable = cv2.resize(bare.astype(np.float32), small, interpolation=cv2.INTER_AREA)
         usable *= np.abs(value).max(axis=2) < 0.5
@@ -158,11 +162,11 @@ class ObjectDetector:
 
     def _clean(self, mask: np.ndarray, core: np.ndarray) -> np.ndarray:
         """Tidy the mask, and drop any patch that is nowhere clearly different from the belt."""
-        speck = _disc(_odd(_SPECK_MM * self.ppm))
+        speck = _disc(_odd(_SPECK_MM * self._scale))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, speck)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disc(_odd(_GAP_MM * self.ppm)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disc(_odd(_GAP_MM * self._scale)))
         # A side face the colour of the belt leaves a slit between an object's top and its base.
-        slit = np.ones((_odd(_SLIT_MM * self.ppm), 1), np.uint8)
+        slit = np.ones((_odd(_SLIT_MM * self._scale), 1), np.uint8)
         mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_CLOSE, slit), cv2.MORPH_OPEN, speck)
         out = np.zeros_like(mask)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -189,7 +193,7 @@ class ObjectDetector:
         for travel, reset in ((self._idle, clear | (known > 0)), (self._covered, clear | (known == _JAMMED))):
             travel += np.float32(step_mm)
             np.copyto(travel, 0, where=reset)
-        stale = (self._idle > _IDLE_MM) | (self._covered > _COVERED_MM)
+        stale = (self._idle > _IDLE_MM * self._unit) | (self._covered > _COVERED_MM * self._unit)
         if stale.any():
             cv2.accumulateWeighted(log, self._belt, 1 - np.exp(-dt / 0.5), stale.astype(np.uint8))
 

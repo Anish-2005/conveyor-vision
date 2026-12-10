@@ -3,6 +3,10 @@
 The visible rubber between objects is correlated with the same rubber a few
 frames ago. Objects are masked out, so a jammed or slipping object cannot fake
 the belt speed, and an empty belt still has one.
+
+One thing can fool it: a weave too fine for the camera aliases, as wagon wheels
+do on film, and the belt appears to crawl or stand still. The objects give that
+away, because nothing outruns the belt it rides on.
 """
 from __future__ import annotations
 
@@ -16,6 +20,8 @@ from scipy import fft as sfft
 _TARGET_SHIFT_PX = 14.0  # displacement at which sub-pixel error becomes negligible
 _MAX_LAG = 6
 _ROW_STEP = 2
+_TRUST = 0.45  # average confidence above which no object can talk the belt out of its reading
+_OUTRUN_FRAMES = 6
 
 
 @dataclass(slots=True)
@@ -30,6 +36,7 @@ class _Snapshot:
 class BeltEstimate:
     speed_mm_s: float
     confidence: float
+    corrected: bool = False  # the reading was wrong until now
 
 
 class BeltSpeedEstimator:
@@ -42,11 +49,21 @@ class BeltSpeedEstimator:
         self._static: np.ndarray | None = None  # texture fixed to the camera, not the belt
         self._speed = 0.0
         self._var = 1e6
+        self._crawl = 0.03 * size[0] / ppm  # mm/s; differences below this mean nothing
+        self._trust = _TRUST
+        self._outrun = 0
+        self._aliased = False
+        self._protest = 0.0
 
     def update(
-        self, gray: np.ndarray, free: np.ndarray, t: float, fallback: float | None = None
+        self,
+        gray: np.ndarray,
+        free: np.ndarray,
+        t: float,
+        fallback: float | None = None,
+        movers: float | None = None,
     ) -> BeltEstimate:
-        """``free`` marks bare belt. ``fallback`` is a speed inferred from objects."""
+        """``free`` marks bare belt. ``fallback`` is the speed of known objects, ``movers`` of anything that moves."""
         texture, weight = self._texture(gray, free)
         snap = self._snapshot(texture, weight, t)
 
@@ -55,10 +72,32 @@ class BeltSpeedEstimator:
             dt_frame = max(t - self._history[-1].t, 1e-3)
             ref = self._reference(dt_frame)
             measured, confidence = self._correlate(ref, snap)
+            if self._aliased and measured is not None and self._is_illusion(measured, confidence):
+                measured, confidence = None, 0.0
             self._filter(measured, confidence, dt_frame, snap.t - ref.t, fallback)
         self._history.append(snap)
+        corrected = self._cross_check(confidence, movers)
         self._learn_static(texture, weight)
-        return BeltEstimate(self._speed, confidence)
+        return BeltEstimate(self._speed, confidence, corrected)
+
+    def _is_illusion(self, measured: float, confidence: float) -> bool:
+        """Near the speed the objects showed, an aliased weave can be believed. Elsewhere it deceives."""
+        far = abs(measured - self._speed) > 0.12 * abs(self._speed) + self._crawl
+        self._protest += 0.04 * (confidence * far - self._protest)
+        if self._protest > 0.55:  # it insists, and with conviction: the objects must have been wrong
+            self._aliased, self._trust, self._protest = False, _TRUST, 0.0
+            return False
+        return far
+
+    def _cross_check(self, confidence: float, movers: float | None) -> bool:
+        self._trust += 0.04 * (confidence - self._trust)
+        beaten = movers is not None and movers > 1.3 * abs(self._speed) + self._crawl
+        self._outrun = self._outrun + 1 if beaten and self._trust < _TRUST else 0
+        if self._outrun < _OUTRUN_FRAMES:
+            return False
+        self._speed, self._var = movers, 400.0
+        self._aliased, self._outrun, self._trust = True, 0, 0.0
+        return True
 
     def _texture(self, gray: np.ndarray, free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         g = gray.astype(np.float32)

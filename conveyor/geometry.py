@@ -11,12 +11,17 @@ import numpy as np
 
 from .config import Calibration
 
+_REFERENCE_MM = 1200.0
+
 
 class BeltGeometry:
     def __init__(self, cal: Calibration, frame_size: tuple[int, int], px_per_mm: float):
         self.length_mm = float(cal.length_mm)
         self.width_mm = float(cal.width_mm)
         self.ppm = float(px_per_mm)
+        # The distances built into this program suit a view this long. Others are scaled to match,
+        # so bolts on a table top and cartons in a factory are treated alike.
+        self.unit = self.length_mm / _REFERENCE_MM
         self.size = (round(self.length_mm * self.ppm), round(self.width_mm * self.ppm))
 
         scale = np.array(frame_size, float) / np.array(cal.image_size, float)
