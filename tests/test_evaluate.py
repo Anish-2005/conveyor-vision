@@ -1,7 +1,5 @@
 import pytest
 
-pytest.importorskip("conveyor.pipeline")
-
 from bench.evaluate import score_crossings
 
 

@@ -40,7 +40,7 @@ class Track:
     visible: bool = True
     speed: float | None = None
     motion: ObjectMotion = ObjectMotion.MEASURING
-    trail: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=64))  # (t, x)
+    trail: deque[tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=64))  # (t, x, belt travel)
     _lag_since: float | None = None
 
     @property
@@ -67,7 +67,7 @@ class Tracker:
 
         crossed = []
         for tr in self.tracks:
-            self._measure(tr, t)
+            self._measure(tr, t, belt_speed)
             tr.motion = self._classify(tr, t, belt_speed)
             self._confirm(tr, travel)
             if tr.confirmed and not tr.counted and tr.born_x < self._line <= tr.x:
@@ -90,7 +90,7 @@ class Tracker:
             cost = np.where((dx > _GATE_MM) | (dy > _GATE_MM), 1e4, dx + 0.6 * dy - 8 * known)
             for r, c in zip(*linear_sum_assignment(cost)):
                 if cost[r, c] < 1e4:
-                    self._hit(self.tracks[r], detections[c], t)
+                    self._hit(self.tracks[r], detections[c], t, travel)
                     unmatched.discard(int(c))
         for tr in self.tracks:
             tr.visible = tr.last_seen == t
@@ -101,13 +101,13 @@ class Tracker:
             )
 
     @staticmethod
-    def _hit(tr: Track, d: Detection, t: float) -> None:
+    def _hit(tr: Track, d: Detection, t: float, travel: float) -> None:
         tr.det, tr.x, tr.y = d, d.x_mm, 0.7 * tr.y + 0.3 * d.y_mm
         tr.hits += 1
         tr.last_seen = t
         if d.clipped:
             tr.trail.clear()  # a half-visible object has no reliable position
-        tr.trail.append((t, d.x_mm))
+        tr.trail.append((t, d.x_mm, travel))
 
     def _confirm(self, tr: Track, travel: float) -> None:
         """Only something the belt has demonstrably carried is an object."""
@@ -119,13 +119,17 @@ class Tracker:
             self._next_id += 1
 
     @staticmethod
-    def _measure(tr: Track, t: float) -> None:
+    def _measure(tr: Track, t: float, belt_speed: float) -> None:
+        """Speed over the last moments, by whichever description fits better: steady, or steady relative to the belt.
+
+        The second keeps a riding object's speed honest while the belt is speeding up or slowing down.
+        """
         pts = [p for p in tr.trail if p[0] >= t - _SPEED_WINDOW_S]
         if tr.visible and len(pts) >= 5 and pts[-1][0] - pts[0][0] > 0.25:
-            time, x = np.array(pts).T
-            slope, error = _fit(time, x)
-            good = np.abs(error) < 6
-            tr.speed = _fit(time[good], x[good])[0] if 5 <= good.sum() < len(x) else slope
+            time, x, travel = np.array(pts).T
+            alone, alone_error = _fit(time, x)
+            slip, slip_error = _fit(time, x - travel)
+            tr.speed = alone if alone_error < slip_error else belt_speed + slip
         elif t - tr.last_seen > 0.5:
             tr.speed = None
 
@@ -151,8 +155,14 @@ class Tracker:
         return unseen < (_COAST_S if tr.confirmed else 0.25)
 
 
-def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, np.ndarray]:
-    """Least-squares speed and the leftover error of each point."""
-    dt, dx = time - time.mean(), x - x.mean()
-    slope = float(dt @ dx / (dt @ dt))
-    return slope, dx - slope * dt
+def _fit(time: np.ndarray, x: np.ndarray) -> tuple[float, float]:
+    """Straight-line slope, ignoring stray points, and the typical error left over."""
+    for _ in range(2):
+        dt, dx = time - time.mean(), x - x.mean()
+        slope = float(dt @ dx / (dt @ dt))
+        error = np.abs(dx - slope * dt)
+        good = error < max(6.0, 3 * float(np.median(error)))
+        if good.all() or good.sum() < 5:
+            break
+        time, x = time[good], x[good]
+    return slope, float(error.mean())
