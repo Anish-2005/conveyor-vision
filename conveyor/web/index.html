@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Conveyor monitor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="identity">
+      <h1 id="line">Conveyor</h1>
+      <span id="camera"></span>
+    </div>
+    <div id="health" class="health"></div>
+    <div id="state" class="state">
+      <strong id="state-word">CONNECTING</strong>
+      <span id="state-since"></span>
+    </div>
+    <time id="clock"></time>
+  </header>
+
+  <div id="alarm" class="alarm" role="status"><strong></strong><span></span></div>
+
+  <main>
+    <div class="left">
+      <figure class="feed">
+        <img id="video" src="/video" alt="Live camera view of the belt with tracked objects outlined">
+        <div id="no-signal" class="no-signal" hidden>NO SIGNAL</div>
+      </figure>
+      <figure class="strip">
+        <figcaption>
+          <h2>Unrolled belt</h2>
+          <span>Every object as it crossed the count line, newest at left</span>
+        </figcaption>
+        <canvas id="linescan" width="1200" height="200"></canvas>
+      </figure>
+    </div>
+
+    <div class="right">
+      <section class="count">
+        <div class="head">
+          <h2>OBJECTS PASSED</h2>
+          <nav>
+            <a href="/export.csv">Export CSV</a>
+            <button id="reset" type="button">Reset</button>
+          </nav>
+        </div>
+        <div class="reading">
+          <output id="count">0</output>
+          <dl>
+            <div><dd id="per-minute">0</dd><dt>per minute</dt></div>
+            <div><dd id="on-belt">0</dd><dt>on belt now</dt></div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="speed">
+        <div class="head"><h2>BELT SPEED</h2></div>
+        <div class="reading">
+          <div><output id="belt-speed">0</output><span class="unit">mm/s</span></div>
+          <dl>
+            <div><dd id="belt-mpm">0.0</dd><dt>m/min</dt></div>
+            <div id="confidence" class="confidence"><dd id="ticks"></dd><dt>sensor confidence</dt></div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="objects">
+        <div class="head"><h2>OBJECT SPEED</h2><span id="more"></span></div>
+        <table>
+          <thead><tr><th>Object</th><th class="num">mm/s</th><th class="num">vs belt</th><th>State</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </section>
+
+      <section class="trend">
+        <div class="head">
+          <h2>Last 60 seconds</h2>
+          <span class="legend"><i class="key-line"></i>belt mm/s<i class="key-dot"></i>object when counted</span>
+        </div>
+        <canvas id="chart"></canvas>
+      </section>
+
+      <section class="log">
+        <div><h2>Belt events</h2><ol id="belt-events"></ol></div>
+        <div><h2>Counted</h2><ol id="count-events"></ol></div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
