@@ -6,14 +6,22 @@ import json
 import numpy as np
 import pytest
 
-pytest.importorskip("conveyor.pipeline")
+from conveyor.overlay import draw_overlay
+from conveyor.pipeline import Pipeline
+from conveyor.types import BeltState, EventKind, ObjectMotion
 
-from conveyor.overlay import draw_overlay  # noqa: E402
-from conveyor.pipeline import Pipeline  # noqa: E402
-from conveyor.types import BeltState, EventKind, ObjectMotion  # noqa: E402
-
-from .scene import (  # noqa: E402
-    BLUE, GREEN, LINE, ORANGE, WHITE, Box, clock, config, events, render, watch,
+from .scene import (
+    BLUE,
+    GREEN,
+    LINE,
+    ORANGE,
+    WHITE,
+    Box,
+    clock,
+    config,
+    events,
+    render,
+    watch,
 )
 
 UNEVEN = [

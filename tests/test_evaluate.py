@@ -2,7 +2,7 @@ import pytest
 
 pytest.importorskip("conveyor.pipeline")
 
-from bench.evaluate import score_crossings  # noqa: E402
+from bench.evaluate import score_crossings
 
 
 @pytest.mark.parametrize("events, missed, false, double", [
