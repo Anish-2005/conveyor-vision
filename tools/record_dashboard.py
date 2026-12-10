@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from multiprocessing.synchronize import Event as MpEvent
 from pathlib import Path
 from typing import Any
@@ -181,8 +181,7 @@ async def record(page_url: str, profile: Path, frames: FrameClock, go: MpEvent, 
             await asyncio.sleep(hold_s)
             await page.call("Page.stopScreencast")
             health = await get_json(http, f"{page_url}/health")
-            await page.post("Browser.close")
-            await asyncio.wait([pump], timeout=5)  # the socket closes when Edge has quit
+            pump.cancel()
     if health["error"]:
         raise RuntimeError(health["error"])
 
@@ -217,8 +216,10 @@ def headless_edge(profile: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        edge.terminate()
-        edge.wait()
+        kill_tree = ["taskkill", "/F", "/T", "/PID", str(edge.pid)]
+        subprocess.run(kill_tree, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with suppress(subprocess.TimeoutExpired):
+            edge.wait(5)  # on a loaded machine Edge can take minutes to finish exiting
 
 
 def main() -> None:
