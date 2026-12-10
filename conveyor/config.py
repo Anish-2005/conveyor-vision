@@ -28,7 +28,7 @@ class Config:
     source: str = ""
     name: str = "Line 1"
     count_line_mm: float | None = None  # default: 60 % of the zone length
-    px_per_mm: float = 0.75  # bird's-eye resolution
+    px_per_mm: float = 0.6  # bird's-eye resolution
     min_object_mm: float = 30.0  # smallest side that counts as an object
     max_speed_mm_s: float = 1500.0
     stop_speed_mm_s: float = 8.0  # below this the belt is "stopped"
